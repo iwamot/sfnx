@@ -22,8 +22,9 @@ class Type:
     """The JSON types a value may have. items and values describe the elements
     of an array and the values of an object; None means nothing is declared.
     fields are the members of an object whose keys are known, as an AWS API
-    response has them. empty says an array is known to have no items, such as
-    `[]`, so what it joins keeps the items of the other. positions are the
+    response has them. empty says the array a value may be is known to have no
+    items, such as `[]`, so what it joins keeps the items of the other; it
+    survives a join with what is not an array at all. positions are the
     types at each place of an array whose places are known, as parallel()
     gives one per branch."""
 
@@ -83,9 +84,17 @@ def union(first: Type | None, second: Type | None) -> Type | None:
         items,
         elements(first, second, OBJECT, first.values, second.values),
         fields,
-        first.empty and second.empty,
+        ARRAY in first.kinds | second.kinds
+        and holds_no_items(first)
+        and holds_no_items(second),
         positions,
     )
+
+
+def holds_no_items(declared: Type) -> bool:
+    """Whether no array the type admits has any items: it admits no array, or
+    only an empty one."""
+    return ARRAY not in declared.kinds or declared.empty
 
 
 def elements(
