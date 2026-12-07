@@ -1,6 +1,8 @@
+import ast
 import base64
 import json
 import re
+import sys
 import textwrap
 import urllib.parse
 from datetime import UTC, datetime, timedelta
@@ -935,6 +937,51 @@ def test_diagnostics(body, message):
     with pytest.raises(CompileError) as raised:
         compile_source(source(body))
     assert message in raised.value.message
+
+
+# Syntax a newer Python parses and an older one rejects, each with the
+# version that added it and the column sfnx's diagnostic points at. An older
+# Python's parser rejects it first, and sfnx passes on what the parser said.
+NEWER_SYNTAX = [
+    (
+        (3, 14),
+        "return t\"order {input['id']}\"",
+        't-strings are not supported; write an f-string: f"order {id}"',
+        12,
+    ),
+    (
+        (3, 15),
+        "xss: list[list] = input['xss']\nreturn [*xs for xs in xss]",
+        (
+            "unpacking with * in a comprehension is not supported; take the "
+            "items in another for: [x for xs in xss for x in xs]"
+        ),
+        13,
+    ),
+    (
+        (3, 15),
+        "ds: list[dict] = input['ds']\nreturn {**d for d in ds}",
+        (
+            "unpacking with ** in a comprehension is not supported; merge in a "
+            "loop: for d in ds: merged = {**merged, **d}"
+        ),
+        12,
+    ),
+]
+
+
+@pytest.mark.parametrize("version, body, message, column", NEWER_SYNTAX)
+def test_newer_syntax_is_rejected_with_what_to_write(version, body, message, column):
+    if sys.version_info < version:
+        with pytest.raises(SyntaxError) as parsed:
+            ast.parse(source(body))
+        message = parsed.value.msg
+    with pytest.raises(CompileError) as raised:
+        compile_source(source(body))
+    assert raised.value.message == message
+    if sys.version_info >= version:
+        line = 5 + body.count("\n") + 1
+        assert (raised.value.line, raised.value.column) == (line, column)
 
 
 @pytest.mark.parametrize(
