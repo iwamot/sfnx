@@ -97,6 +97,7 @@ EXPRESSIONS = {
     "line of its own first",
     "Set": "JSON has lists only; write a list: [a, b]",
     "Starred": "unpacking with * is not supported; write the items out",
+    "TemplateStr": 't-strings are not supported; write an f-string: f"order {id}"',
     "Await": "await is not supported; call task() on a line of its own",
     "Yield": "yield is not supported; return a list",
     "YieldFrom": "yield from is not supported; return a list",
@@ -706,6 +707,13 @@ class Translator:
                 node,
             )
         if isinstance(node, ast.DictComp):
+            # {**d for d in ds} leaves the value out.
+            if node.value is None:
+                raise CompileError(
+                    "unpacking with ** in a comprehension is not supported; "
+                    "merge in a loop: for d in ds: merged = {**merged, **d}",
+                    node,
+                )
             return self.dict_comprehension(node)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call):
             # A call sfnx cannot compile is what to rewrite: its result has no
@@ -717,6 +725,12 @@ class Translator:
         )
 
     def comprehension(self, node: ast.ListComp) -> Expr:
+        if isinstance(node.elt, ast.Starred):
+            raise CompileError(
+                "unpacking with * in a comprehension is not supported; take the "
+                "items in another for: [x for xs in xss for x in xs]",
+                node.elt,
+            )
         if len(node.generators) > 1:
             return self.flattened(node.generators, node.elt)
         return self.mapped(node.generators[0], node.elt)
