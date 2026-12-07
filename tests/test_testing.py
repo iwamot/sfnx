@@ -1,4 +1,5 @@
 import re
+from itertools import combinations
 from pathlib import Path
 
 import pytest
@@ -157,23 +158,42 @@ def test_assign_and_output_read_the_variables_from_before_the_state():
         asl.run(machine(task), {}, {"s": lambda arguments: 0})
 
 
-@pytest.mark.parametrize(
-    "errors, error, expected",
-    [
-        (["States.ALL"], "Oops", True),
-        (["States.TaskFailed"], "States.Timeout", False),
-        (["States.ALL"], "States.Timeout", True),
-        (["States.ALL"], "States.DataLimitExceeded", True),
-        (["States.TaskFailed"], "States.DataLimitExceeded", True),
-        (["States.TaskFailed"], "States.QueryEvaluationError", False),
-        (["States.ALL"], "States.QueryEvaluationError", True),
-        (["States.DataLimitExceeded"], "States.DataLimitExceeded", True),
-        (["States.ALL"], "States.Runtime", False),
-        (["States.Runtime"], "States.Runtime", False),
-    ],
-)
-def test_matches(errors, error, expected):
-    assert testing.matches(errors, error) is expected
+# Names an ErrorEquals may list. A name is compared as it is written, so
+# States.All is not States.ALL.
+LISTED = [
+    "States.ALL",
+    "States.TaskFailed",
+    "States.Timeout",
+    "States.Runtime",
+    "States.DataLimitExceeded",
+    "Oops",
+    "States.All",
+]
+# Errors a state may fail with, beside whether States.TaskFailed catches it.
+# States.Runtime is left out: nothing catches it.
+RAISED = [
+    ("Oops", True),
+    ("States.TaskFailed", True),
+    ("States.DataLimitExceeded", True),
+    ("States.timeout", True),
+    ("States.Timeout", False),
+    ("States.QueryEvaluationError", False),
+]
+
+
+def test_an_error_is_caught_by_its_name_or_a_wildcard_that_covers_it():
+    for size in range(len(LISTED) + 1):
+        for picked in combinations(LISTED, size):
+            errors = list(picked)
+            for error, task_failed_catches in RAISED:
+                expected = (
+                    error in picked
+                    or "States.ALL" in picked
+                    or ("States.TaskFailed" in picked and task_failed_catches)
+                )
+                assert testing.matches(errors, error) is expected, (errors, error)
+            assert testing.matches(errors, "States.Runtime") is False, errors
+            assert errors == list(picked)
 
 
 def flaky(*outcomes: object):
