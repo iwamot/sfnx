@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from sfnx import __version__
+from sfnx import __version__, placeholders
 from sfnx.compiler import definitions, read
 from sfnx.diagnostics import CompileError
 
@@ -19,6 +19,9 @@ Examples:
   sfnx compile app.py -o out/    write one <function>.asl.json per @state_machine
   sfnx compile app.py --source-locations
                                  end each state's Comment with the lines it comes from
+  sfnx placeholders app.py       list the ${Name} placeholders and the states using each
+  sfnx placeholders app.py --envsubst
+                                 print them as envsubst takes them
 
 Exit codes:
   0  success
@@ -62,6 +65,18 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="end each state's Comment with the lines of the source it comes from",
     )
+    placeholders_parser = sub.add_parser(
+        "placeholders",
+        help="list the ${Name} placeholders the deployment fills in",
+    )
+    placeholders_parser.add_argument(
+        "source", help="Python file with @state_machine functions"
+    )
+    placeholders_parser.add_argument(
+        "--envsubst",
+        action="store_true",
+        help="print the names on one line as envsubst takes them",
+    )
     return root
 
 
@@ -75,6 +90,13 @@ def main(argv: list[str] | None = None) -> int:
         root.print_help(sys.stderr)
         return 2
     try:
+        if args.command == "placeholders":
+            used = placeholders.placeholders(
+                definitions(read(args.source), args.source, False)
+            )
+            render = placeholders.envsubst if args.envsubst else placeholders.table
+            print(render(used), end="")
+            return 0
         found = definitions(read(args.source), args.source, args.source_locations)
         return write(args.source, found, args.output)
     except CompileError as exc:
