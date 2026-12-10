@@ -18,6 +18,14 @@ aws.sdk.dynamodb.get_item(TableName="${Table}", Key=key)
 
 A placeholder inside a string argument is an ordinary string to the compiler. A resource ARN may be a placeholder too (`activity("${ApproveActivityArn}", input)`, or `task("${Resource}", ...)` for any Task), and is then passed through unchecked.
 
+`sfnx placeholders` lists what a deployment has to fill in, with the states that use each:
+
+```
+$ sfnx placeholders app.py
+ChargeFunctionArn  return
+Table              item
+```
+
 ## Building the definitions to deploy
 
 `uvx sfnx` is for trying a file. A project that deploys the definitions compiles them from a locked environment, since the definition depends on the versions of sfnx, botocore, jsonata-python and Python ([compatibility.md](compatibility.md#what-the-version-does-not-fix)). botocore and jsonata-python come in as dependencies of sfnx, so the lock file pins them along with sfnx:
@@ -119,10 +127,10 @@ The call succeeds for a definition that fails validation too: its `result` is `O
 
 ## The AWS CLI
 
-For a quick try, fill the placeholders and create the machine with a role that may call the services. Name the placeholders for `envsubst`: without the list it would also rewrite `$states`, `$count` and the other JSONata variables in the file.
+For a quick try, fill the placeholders and create the machine with a role that may call the services. Name the placeholders for `envsubst`: without the list it would also rewrite `$states`, `$count` and the other JSONata variables in the file. `sfnx placeholders --envsubst` prints the list:
 
 ```bash
-Table=stock ChargeFunctionArn=arn:aws:lambda:... envsubst '${Table} ${ChargeFunctionArn}' < fulfill.asl.json > deploy.asl.json
+Table=stock ChargeFunctionArn=arn:aws:lambda:... envsubst "$(sfnx placeholders --envsubst app.py)" < fulfill.asl.json > deploy.asl.json
 aws stepfunctions create-state-machine --name fulfill --role-arn arn:aws:iam::...:role/... --definition file://deploy.asl.json
 aws stepfunctions start-execution --state-machine-arn arn:aws:states:... --input '{"id": "o-1", "items": []}'
 ```

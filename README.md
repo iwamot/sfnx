@@ -284,6 +284,7 @@ sfnx - write Step Functions workflows as Python functions and compile them to Am
 positional arguments:
   command
     compile       compile the @state_machine functions of a file to ASL
+    placeholders  list the ${Name} placeholders the deployment fills in
 
 options:
   -h, --help      show this help message and exit
@@ -295,6 +296,9 @@ Examples:
   sfnx compile app.py -o out/    write one <function>.asl.json per @state_machine
   sfnx compile app.py --source-locations
                                  end each state's Comment with the lines it comes from
+  sfnx placeholders app.py       list the ${Name} placeholders and the states using each
+  sfnx placeholders app.py --envsubst
+                                 print them as envsubst takes them
 
 Exit codes:
   0  success
@@ -308,6 +312,7 @@ Exit codes:
 - `-o` ending in `.json` writes the only machine to that file; any other path is a directory that receives `<function>.asl.json` per machine. Missing directories are created.
 - The first error stops the compilation, so one run reports one line.
 - `--source-locations` ends each state's `Comment` with the lines of the source it comes from; [docs/deployment.md](https://github.com/iwamot/sfnx/blob/main/docs/deployment.md#tracing-a-state-back-to-the-source) describes the line.
+- `placeholders` compiles the file as `compile` does and lists the `${Name}` placeholders in what it compiles to, a name being letters, digits and underscores, as `envsubst` reads one. Each comes with the states that use it, as `machine.state` when the file has several machines, and with the machine's name for one written outside every state.
 
 ## Output
 
@@ -316,6 +321,8 @@ Exit codes:
 | stdout (exit 0) | the definition as indented JSON in UTF-8, with text as written | valid JSON of a definition |
 | stderr (exit 1) | `<path>:<line>:<column>: <message>` | the location before the message |
 | stderr (exit 2) | `<path>: <reason>`, or a message naming the path | the path |
+| stdout of `placeholders` (exit 0) | one line per placeholder in name order: the name, then the states that use it | the name, first on its line |
+| stdout of `placeholders --envsubst` (exit 0) | `${Name}` for each, separated by spaces, on one line | the whole line |
 
 The line and the column count from 1, and the column counts characters: a tab is one column, and so is a character outside ASCII, whatever it takes on screen or in UTF-8 or UTF-16.
 
