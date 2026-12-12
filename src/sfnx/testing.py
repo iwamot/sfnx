@@ -452,9 +452,9 @@ def check_expressions(where: str, template: object, allowed: frozenset[str]) -> 
             raise InvalidDefinition(
                 f"{where}: {code.strip()} does not parse: {exc}"
             ) from exc
-        for field in states_fields(parsed):
-            if field not in allowed:
-                raise InvalidDefinition(f"{where}: $states has no {field} here")
+        for name in states_fields(parsed):
+            if name not in allowed:
+                raise InvalidDefinition(f"{where}: $states has no {name} here")
 
 
 def states_fields(parsed: object) -> set[str]:
