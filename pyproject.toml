@@ -43,7 +43,7 @@ Issues = "https://github.com/iwamot/sfnx/issues"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
-    "hypothesis==6.170.42",
+    "hypothesis==6.170.43",
     "jsonata-python==0.7.2",
     "pip-licenses==6.0.1",
     "pytest==9.2.0",
