@@ -10,7 +10,7 @@ workflows:
     '.github/workflows/dependency-review.yml': []
     '.github/workflows/oide.yml': []
     '.github/workflows/release.yml':
-        - 'iwamot/actions@bf746472fbbfd277778da3ee4efd38812efd7d60'
+        - 'iwamot/actions@5b26b6425022ae9b2383d641ea00474e3a235ddc'
         - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/renovate.yml': []
     '.github/workflows/validate.yml': []
@@ -20,32 +20,27 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a':
-        ref: 'v0.0.7'
-        commit: 'sha1-39b6ce43875c196a579e31635b11aa2a2036384a'
+    'astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5':
+        ref: 'v0.0.8'
+        commit: 'sha1-feb3cb0c981e24ce823147a4d0027be06c8276d5'
         owner_id: 115962839
         repo_id: 1101470881
         uses:
-            - 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7'
-    'astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d':
-        ref: 'v10.4.0'
-        commit: 'sha1-1db35dd8eee11c5894872e0b383ae6c406cf738d'
+            - 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
+    'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951':
+        ref: 'v10.4.2'
+        commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
-    'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7':
-        ref: 'v10.2.0'
-        commit: 'sha1-c18668ad3cf93ea998bef934396af7bb5c839dc7'
-        owner_id: 115962839
-        repo_id: 846733598
-    'iwamot/actions@bf746472fbbfd277778da3ee4efd38812efd7d60':
-        ref: 'v2.19.0'
-        commit: 'sha1-bf746472fbbfd277778da3ee4efd38812efd7d60'
+    'iwamot/actions@5b26b6425022ae9b2383d641ea00474e3a235ddc':
+        ref: 'v2.20.0'
+        commit: 'sha1-5b26b6425022ae9b2383d641ea00474e3a235ddc'
         owner_id: 16149
         repo_id: 1215968540
         uses:
             - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-            - 'astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a'
-            - 'astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d'
+            - 'astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5'
+            - 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
     'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c':
         ref: 'v2.24.1'
         commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
