@@ -13,4 +13,4 @@ wheel=$(echo dist/*.whl)
 uv run --isolated --no-project --with "$wheel" python -c "import sfnx.testing"
 uv run --isolated --no-project --with "${wheel}[testing]" python -c "import sfnx.testing"
 # The compiler reads Python's own syntax tree, which changes between versions.
-uv run --isolated --group dev pytest -q -p no:cacheprovider
+uv run --isolated --group dev pytest -n auto --dist worksteal -q -p no:cacheprovider
