@@ -829,15 +829,20 @@ class Run:
     counts: Counter[str]
 
 
-def in_definition(
-    program: str, execution_input: object, optimizing: bool, varying: bool
-) -> Run:
-    """The run of the definition before or after the passes. The functions
-    that give another value on each call give the next of a sequence where
-    varying is set, and always the same value otherwise."""
+def compiled(program: str, optimizing: bool) -> Mapping[str, object]:
+    """The definition before or after the passes."""
     (definition,) = definitions(
         program, "<program>", False, optimizing, checking=True
     ).values()
+    return definition
+
+
+def in_definition(
+    definition: Mapping[str, object], execution_input: object, varying: bool
+) -> Run:
+    """The run of a definition. The functions that give another value on each
+    call give the next of a sequence where varying is set, and always the same
+    value otherwise."""
     counts: Counter[str] = Counter()
 
     def counted(name: str, value: Callable[[int], object]) -> Callable[..., object]:
@@ -876,12 +881,13 @@ def scopes(states: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
             yield from scopes(state["ItemProcessor"]["States"])
 
 
-def changing_passes(program: str) -> Iterator[str]:
+def changing_passes(definition: Mapping[str, object]) -> Iterator[str]:
     """What leads to each Pass the passes leave that assigns a value that
     changes on evaluation: the Passes spread_passes would take in if it took
     such values, for the statistics of the test below to count."""
-    (definition,) = definitions(program, "<program>", False, True).values()
-    for states in scopes(definition["States"]):
+    machine_states = definition["States"]
+    assert isinstance(machine_states, dict)
+    for states in scopes(machine_states):
         for name, state in states.items():
             assert isinstance(state, dict)
             if state["Type"] != "Pass" or not any(
@@ -920,21 +926,22 @@ def test_the_passes_keep_what_the_definition_does(data):
     gives the next value of a sequence, a definition that calls it as often
     reads the same values in the same order."""
     program = Program(data, volatile=True).source()
+    plain, optimized = compiled(program, False), compiled(program, True)
     # How often the programs reach a Pass that holds such a value, which
     # --hypothesis-show-statistics lists, so a change of the programs that
     # stops making them shows.
-    for leading in set(changing_passes(program)):
+    for leading in set(changing_passes(optimized)):
         event(f"a Pass assigns a value that changes, reached by {leading}")
     execution_input = data.draw(INPUTS)
-    before = in_definition(program, execution_input, False, False)
-    after = in_definition(program, execution_input, True, False)
+    before = in_definition(plain, execution_input, False)
+    after = in_definition(optimized, execution_input, False)
     shown = f"{program}\ninput: {execution_input}\nbefore: {before}\nafter: {after}"
     assert after.error == before.error, shown
     assert same(before.output, after.output), shown
     assert after.calls == before.calls, shown
     assert all(after.counts[n] <= before.counts[n] for n in after.counts), shown
-    before = in_definition(program, execution_input, False, True)
-    after = in_definition(program, execution_input, True, True)
+    before = in_definition(plain, execution_input, True)
+    after = in_definition(optimized, execution_input, True)
     if after.counts == before.counts:
         assert after.error == before.error, shown
         assert same(before.output, after.output), shown
@@ -957,7 +964,7 @@ def test_the_definition_calls_what_changes_no_more_often_than_cpython(data):
     program = Program(data, volatile=True).source()
     execution_input = data.draw(INPUTS)
     expected = cpython_counts(program, execution_input)
-    actual = in_definition(program, execution_input, True, False).counts
+    actual = in_definition(compiled(program, True), execution_input, False).counts
     assert all(actual[n] <= expected[n] for n in actual), (
         f"{program}\ninput: {execution_input}\nCPython: {expected}\nASL: {actual}"
     )
@@ -1071,10 +1078,7 @@ def test_the_passes_read_the_time_between_the_same_calls_and_waits(data):
     execution_input = data.draw(INPUTS)
     runs = []
     for optimizing in (False, True):
-        (definition,) = definitions(
-            program, "<program>", False, optimizing, checking=True
-        ).values()
-        runs.append(timed(definition, execution_input))
+        runs.append(timed(compiled(program, optimizing), execution_input))
     before, after = runs
     shown = f"{program}\ninput: {execution_input}\nbefore: {before}\nafter: {after}"
     assert after.error == before.error, shown
