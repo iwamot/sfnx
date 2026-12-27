@@ -1,6 +1,13 @@
-import math
-from itertools import product
+"""What each function of sfnx.syntax says of code: of small codes, and of those
+codes inside every form of JSONata that holds another, one in the other, where
+what is said follows from what the form does with the code in it."""
 
+import itertools
+import math
+import operator
+from dataclasses import dataclass
+
+import jsonata
 import pytest
 
 from sfnx.syntax import (
@@ -21,6 +28,7 @@ from sfnx.syntax import (
     mentions,
     most_reads,
     names_read,
+    opposite_numeric_test,
     path_alone,
     propagation,
     reads_context,
@@ -38,634 +46,606 @@ from sfnx.syntax import (
 )
 
 
-@pytest.mark.parametrize(
-    "code, reads",
-    [
-        # Called without the argument the context gives.
-        ("$string()", True),
-        ("$exists($string()) ? 1 : 0", True),
-        # The arguments written may take the second place and on, as a
-        # number first does for $substring, and 'b' and 2 do for $split.
-        ("$substring($s, 1)", True),
-        ("$substring(1, 2)", True),
-        ("$split('b', 2)", True),
-        ("$fromMillis($n)", True),
-        # -$n is a number or undefined, and undefined as the width leaves
-        # the first place to the context.
-        ("$pad($s, -$n)", True),
-        # Called with ? or passed or bound as a value, its arguments are not
-        # all written in the call.
-        ("$pad(?, -10)", True),
-        ("$map($xs, $string)", True),
-        ("($f := $string; $f())", True),
-        ("$map($xs, function($v) { $string() })", True),
-        # What the parser cannot read.
-        ("$foo(", True),
-        # Every argument written, or ones that can only take their own
-        # places: a string for $split's separator, a number for $pad's width.
-        ("$string($x)", False),
-        ("$substring($s, 1, 2)", False),
-        ("$split($v, '')", False),
-        ("$pad($s, -10)", False),
-        ("$s ~> $pad(-10)", False),
-        ("$formatNumber($x, '0.00')", False),
-        ("$fromMillis($millis() + 3600000)", False),
-        ("$match($text, /a/)", False),
-        # A later step or a filter gives the item it reads.
-        ("$xs.$string()", False),
-        ("$xs[$string() = 'a']", False),
-        ("$a + 1", False),
-    ],
-)
-def test_what_may_read_the_context(code, reads):
-    assert reads_context(code) is reads
+@dataclass(frozen=True)
+class Form:
+    """Code with a place for another, HERE, evaluated from least to most times
+    each time the form is, with the variables the form itself reads and binds,
+    and whether it gives the code in it an item to read."""
+
+    code: str
+    least: int = 1
+    most: float = 1
+    reads: frozenset[str] = frozenset()
+    bound: frozenset[str] = frozenset()
+    item: bool = False
+
+    def around(self, code: str) -> str:
+        return self.code.replace("HERE", code)
 
 
-@pytest.mark.parametrize(
-    "code, reference",
-    [
-        # Where nothing gives an item: the top of the expression, a
-        # function's body there, the first step of a path there.
-        ("foo", "foo"),
-        ("$", "$"),
-        ("$.foo", "$"),
-        ("foo[0]", "foo"),
-        ("{'a': foo}", "foo"),
-        ("$exists(foo) ? 1 : 0", "foo"),
-        ("(function() { $exists(foo) })()", "foo"),
-        ("$map($x, function($v) { foo })", "foo"),
-        # $$ is rejected everywhere.
-        ("$$", "$$"),
-        ("$x[$$.a = 1]", "$$"),
-        # A later step, a filter, a grouping and a sort give an item.
-        ("$x.foo", None),
-        ("$x.(foo)", None),
-        ("$x[foo]", None),
-        ("$x[$ > 1]", None),
-        ("$x{$string(a): foo}", None),
-        ("$x^(a)", None),
-        # A function called without its argument reads the input, which is
-        # undefined there, and is accepted; so is a $ in a string.
-        ("$string()", None),
-        ("'$ foo'", None),
-        ("$a + 1", None),
-        # What the parser cannot read.
-        ("$foo(", None),
-    ],
-)
-def test_what_step_functions_rejects_for_want_of_an_input(code, reference):
-    assert unsupported_reference(code) == reference
+def of(*names: str) -> frozenset[str]:
+    return frozenset(names)
 
 
-@pytest.mark.parametrize(
-    "code, own, context, name",
-    [
-        # The execution's input reads alike in every state.
-        ("$states.context.Execution.Input.a", False, False, False),
-        (
-            "$states.context.StateMachine.Id & $states.context.Map.Item.Index",
-            *[False] * 3,
-        ),
-        # A state's input, result and error output are its own.
-        ("$states.input.a", True, False, False),
-        ("$count($states.result)", True, False, False),
-        # The other parts of the context are the state's own too.
-        ("$states.context.Task.Token", True, True, False),
-        ("$states.context.State.Name", True, True, True),
-        # Read whole, or another way, any part may be read.
-        ("$states.context", True, True, True),
-        ("$states", True, True, True),
-        ("$states[0]", True, True, True),
-        ("$states[0].input", True, True, True),
-        # The names stop where a step is not a name, as a block is not.
-        ("$states.context.(Execution)", True, True, True),
-        # A string that spells it reads nothing.
-        ("'$states.input'", False, False, False),
-        # What the parser cannot read may read any of it.
-        ("$states.input(", True, True, True),
-    ],
-)
-def test_states_read(code, own, context, name):
-    assert reads_own_states(code) == own
-    assert reads_own_context(code) == context
-    assert reads_state_name(code) == name
+FORMS = [
+    Form("(HERE)"),
+    Form("(HERE) + 1"),
+    Form("'a' & (HERE)"),
+    Form("-(HERE)"),
+    Form("[HERE, 1]"),
+    Form('{"k": HERE}'),
+    Form("[(HERE), (HERE)]", 2, 2),
+    Form("(HERE) ? 1 : 2"),
+    Form("$c ? (HERE) : 1", 0, 1, of("c")),
+    Form("$c ? (HERE)", 0, 1, of("c")),
+    Form("$c ? (HERE) : [HERE, HERE]", 0, 2, of("c")),
+    Form("(HERE) or $c", 1, 1, of("c")),
+    Form("$c and (HERE)", 0, 1, of("c")),
+    Form("$count(HERE)", 1, 1, of("count")),
+    Form("($v := (HERE); $v & $v)", 1, 1, of(), of("v")),
+    Form("(HERE).b"),
+    Form("$map($r, function($i) { [$i, HERE] })", 0, math.inf, of("map", "r"), of("i")),
+    Form("$r[(HERE) = 1]", 0, math.inf, of("r"), of(), True),
+    Form("$r.(HERE)", 0, math.inf, of("r"), of(), True),
+    Form("$r^(HERE)", 0, math.inf, of("r"), of(), True),
+    Form("$r{$string(HERE): 1}", 0, math.inf, of("r", "string"), of(), True),
+]
+# A form that reads once, one that may not, one that reads twice, one that
+# gives an item, and one in a function, around every form.
+OUTER = [FORMS[1], FORMS[8], FORMS[6], FORMS[17], FORMS[16]]
+NESTED = [*[(form,) for form in FORMS], *itertools.product(FORMS, OUTER)]
+# What the parser cannot read.
+BROKEN = ["$foo(", "$x +", "[$x", "$states.input(", "$random("]
+BROKEN += ["$x /*", "$x /* c", "$x /* c *"]
 
 
-@pytest.mark.parametrize(
-    "code, name",
-    [
-        ("$states.context.State.Name", True),
-        # The State part, the context and $states whole hold the name.
-        ("$states.context.State", True),
-        ("$states.context", True),
-        ("$states", True),
-        # Read another way, any part may be read.
-        ("$states[0]", True),
-        ("$states.input(", True),
-        # When the state was entered and its retries do not name it.
-        ("$states.context.State.EnteredTime", False),
-        ("$states.context.State.RetryCount", False),
-        ("$states.context.Execution.Input.a", False),
-        ("$states.input.a", False),
-    ],
-)
-def test_what_may_read_the_name_of_the_state(code, name):
-    assert reads_the_name(code) == name
+def held(code: str, forms: tuple[Form, ...]) -> str:
+    for form in forms:
+        code = form.around(code)
+    return code
 
 
-@pytest.mark.parametrize(
-    "code, changing",
-    [
-        ("$random() * 2", True),
-        ("$now()", True),
-        # $eval may call either, and reads variables by names not written.
-        ("$eval('1')", True),
-        # A function passed on is called too.
-        ("$map([1, 2], $random)", True),
-        # A string that spells one calls nothing.
-        ("'$random()'", False),
-        # A function of that name the expression defines is its own.
-        ("($random := function() { 1 }; $random())", False),
-        ("$count($xs)", False),
-        # What the parser cannot read may call anything its text names.
-        ("$random(", True),
-    ],
-)
-def test_changes(code, changing):
-    assert changes(code) == changing
+# Codes, with how often each evaluation reads $x, at least and at most.
+READING = {
+    "$x": (1, 1),
+    "$x.a": (1, 1),
+    "$x[0]": (1, 1),
+    "$y": (0, 0),
+    "$xx": (0, 0),
+    "'$x'": (0, 0),
+    "$x ? $x : $x": (1, 2),
+    "$y ? $x : 1": (0, 1),
+    "($x := 1; $x + $x)": (0, 0),
+    "($z := $x; $z + $z)": (1, 1),
+    "$map($r, function($x) { $x })": (0, 0),
+}
 
 
-@pytest.mark.parametrize(
-    "code, lone, path, operand",
-    [
-        ("$x", "x", True, True),
-        (" $x ", "x", True, True),
-        ("$states", "states", True, True),
-        ("$a.b.c", None, True, True),
-        # A filter makes more than the variable or the path.
-        ("$x[0]", None, False, False),
-        ("$a.b[0]", None, False, False),
-        # The context and the root are no variables, but read as one operand.
-        ("$", None, False, True),
-        ("$count($x)", None, False, True),
-        ("($v := 1; $v)", None, False, True),
-        ("'s'", None, False, True),
-        ("1.5", None, False, True),
-        ("true", None, False, True),
-        # A negative number, a built array or object, and an operator do not.
-        ("-1", None, False, False),
-        ("[1, 2]", None, False, False),
-        ('{"k": 1}', None, False, False),
-        ("$a + 1", None, False, False),
-        # Parentheses in strings are text, and two groups are not one.
-        ("('(') + (')')", None, False, False),
-        ("$f(", None, False, False),
-    ],
-)
-def test_shapes(code, lone, path, operand):
-    assert lone_variable(code) == lone
-    assert path_alone(code) == path
-    assert atomic(code) == operand
+def times(one: float, other: float) -> float:
+    return 0 if 0 in {one, other} else one * other
 
 
-@pytest.mark.parametrize(
-    "code, loose",
-    [
-        ("$a or $b", True),
-        ("$a ? 1 : 2", True),
-        ("$v := 1", True),
-        ("$a and $b", False),
-        ("($a or $b)", False),
-        ("$a = 'or'", False),
-        ("$f(", True),
-    ],
-)
-def test_looser_than_and(code, loose):
-    assert looser_than_and(code) == loose
+def test_what_code_may_read_is_bounded_by_the_forms_it_is_in():
+    for (code, (_, most)), forms in itertools.product(READING.items(), NESTED):
+        bound = float(most)
+        for form in forms:
+            bound = times(bound, form.most)
+        assert most_reads(held(code, forms), "x") == bound, held(code, forms)
+    assert all(most_reads(code, "x") == math.inf for code in BROKEN)
 
 
-@pytest.mark.parametrize(
-    "code, found",
-    [
-        # The one item of an array written around it holds the brackets.
-        ("[$m]", [(0, 4, "m", Place.ITEM)]),
-        ("$count([[$m]][0])", [(8, 12, "m", Place.ITEM)]),
-        (
-            "$type($m) = 'array' ? [[$m]] : $m",
-            [
-                (6, 8, "m", Place.OPERAND),
-                (23, 27, "m", Place.ITEM),
-                (31, 33, "m", Place.OPERAND),
-            ],
-        ),
-        ("$string($m) & $n", [(8, 10, "m", Place.OPERAND)]),
-        # An item among others merges the items of an array alike.
-        ("[$m, 1]", [(1, 3, "m", Place.OTHER)]),
-        # A step or a filter would follow a value written in its place.
-        ("$m.a", [(0, 2, "m", Place.OTHER)]),
-        ("$m[0]", [(0, 2, "m", Place.OTHER)]),
-        ("[$m[0]]", [(1, 3, "m", Place.OTHER)]),
-        ("$m{'a': 1}", [(0, 2, "m", Place.OTHER)]),
-        ("$x.$m", [(3, 5, "m", Place.OTHER)]),
-        ("$mm + $m", [(6, 8, "m", Place.OPERAND)]),
-        # A string or a comment that spells the name does not read it.
-        ("'$m' & $m", [(7, 9, "m", Place.OPERAND)]),
-        ("$m /* $m */ & ''", [(0, 2, "m", Place.OPERAND)]),
-    ],
-)
-def test_where_code_reads_a_variable(code, found):
-    assert reads_of(code, {"m"}) == found
+def test_code_always_reads_what_every_form_around_it_evaluates():
+    for (code, (least, _)), forms in itertools.product(READING.items(), NESTED):
+        found = always_read(held(code, forms))
+        always = least > 0 and all(form.least for form in forms)
+        assert ("x" in found) == always, held(code, forms)
+    # A function called by its name is read, and so is what a path starts from.
+    assert always_read("$f($a.b[$c = 1])") == {"f", "a"}
+    assert not any(always_read(code) for code in BROKEN)
 
 
-def test_code_the_parser_cannot_read_has_no_reads():
-    assert reads_of("[$m", {"m"}) is None
+def test_an_evaluation_count_is_both_bounds():
+    for (code, (least, most)), form in itertools.product(READING.items(), FORMS):
+        low = 1 if least and form.least else 0
+        high = times(most, form.most)
+        expected = EvaluationCount(low, None if high == math.inf else int(high))
+        assert evaluations(form.around(code), "x") == expected
 
 
-@pytest.mark.parametrize(
-    "code, built",
-    [
-        ("[1, $a]", True),
-        ("{'a': $a}", True),
-        ("[1, 2][0]", False),
-        ("$a", False),
-        ("($a)", False),
-        ("[1", False),
-    ],
-)
-def test_what_builds_an_array_or_an_object(code, built):
-    assert builds(code) == built
+def test_a_read_is_always_conditional_or_never():
+    for (code, (least, _)), form in itertools.product(READING.items(), FORMS):
+        found = strictness(form.around(code), "x")
+        if least and form.least:
+            assert found is Strictness.ALWAYS
+        elif code in {"$x", "$x.a", "$x[0]", "$x ? $x : $x", "$y ? $x : 1"} or (
+            code == "($z := $x; $z + $z)"
+        ):
+            assert found is Strictness.CONDITIONAL
+        else:
+            assert found is Strictness.NEVER
 
 
-@pytest.mark.parametrize(
-    "code, reads",
-    [
-        ("$a + $b", {"a", "b"}),
-        # $states is a variable too, and so is a function called by name.
-        ("$count($states.input)", {"count", "states"}),
-        # The context and the root are not variables.
-        ("$count($ys[$ != 1]) + $$.a", {"count", "ys"}),
-        # A block binds a name for the expressions after the binding, and the
-        # binding reads the name from before it.
-        ("($x := $x + 1; $x * $y)", {"x", "y"}),
-        ("($v := 1; $v)", set()),
-        # A filter on the block reads what is bound around it.
-        ("($v := 1; $v)[$v]", {"v"}),
-        ("([1, 2])[$i]", {"i"}),
-        # A function's parameters are its own; what else its body reads is
-        # read.
-        ("function($i) { $i + $k }", {"k"}),
-        # @ and # bind for the step's filters and the steps after it.
-        ("$xs#$i[$i > $j].($i)", {"xs", "j"}),
-        ("$xs@$e.($e + $f)", {"xs", "f"}),
-        # A binding anywhere but right in a block binds nothing for certain,
-        # so the name still counts as read.
-        ("$f(($v := 1)) + $v", {"f", "v"}),
-        # A string spells a name, which is not a read.
-        ("'$n' & $m", {"m"}),
-        # Inside an object.
-        ('{"k": $v}', {"v"}),
-    ],
-)
-def test_names_read(code, reads):
-    assert names_read(code) == reads
+# Codes, with the variables they read.
+NAMES = {
+    "$a + $b": of("a", "b"),
+    "$states.input": of("states"),
+    "$ys[$ != 1]": of("ys"),
+    "($x := $x + 1; $x * $y)": of("x", "y"),
+    "($w := 1; $w)": of(),
+    "($w := 1; $w)[$w]": of("w"),
+    "function($k) { $k + $a }": of("a"),
+    "$xs#$j[$j > $b].($j)": of("xs", "b"),
+    "$xs@$e.($e + $f)": of("xs", "f"),
+    # A binding anywhere but right in a block binds nothing for certain.
+    "$f(($w := 1)) + $w": of("f", "w"),
+    "'$n' & $m": of("m"),
+    "1": of(),
+}
 
 
-def test_what_the_parser_cannot_read_reads_every_name_it_spells():
+def test_names_are_read_wherever_they_are():
+    for (code, reads), forms in itertools.product(NAMES.items(), NESTED):
+        expected = reads.union(*(form.reads for form in forms))
+        assert names_read(held(code, forms)) == expected, held(code, forms)
+    # What the parser cannot read reads every name it spells.
     assert names_read("$f($x") == {"f", "x"}
 
 
+def test_facts_say_what_is_bound_and_what_a_string_spells():
+    codes = {
+        "($w := 1; $w + 1)": (of("w"), of()),
+        "$xs@$e#$j.($e + $j)": (of("e", "j"), of()),
+        "function($a, $b) { $a }": (of("a", "b"), of()),
+        "$w": (of(), of()),
+        "'$w := 1'": (of(), of("w")),
+        '"a $n and $m"': (of(), of("n", "m")),
+        '{"$k": 1}': (of(), of("k")),
+        "$match($s, /a$n/)": (of(), of("n")),
+        "'$1'": (of(), of()),
+    }
+    for (code, (bound, spelled)), forms in itertools.product(codes.items(), NESTED):
+        found = facts(held(code, forms))
+        assert found is not None
+        assert found.bound == bound.union(*(form.bound for form in forms))
+        assert found.spelled == spelled
+    assert all(facts(code) is None for code in BROKEN)
+
+
+def test_a_name_is_mentioned_where_it_is_read_bound_or_spelled():
+    codes = {
+        "$order.id": True,
+        "($order := 1; 2)": True,
+        "$uppercase('$order')": True,
+        "function($order) { 1 }": True,
+        "$orders.id": False,
+        "order": False,
+        "'order'": False,
+    }
+    for (code, found), forms in itertools.product(codes.items(), NESTED):
+        assert mentions(held(code, forms), "order") == found
+    assert all(mentions(code, "order") for code in BROKEN)
+
+
+# Codes, with how they read $states: a part of the state's own, a part of the
+# context that is not the same in every state, the State part, and the name.
+STATES = {
+    "$states.context.Execution.Input.a": (False, False, False, False),
+    "$states.context.StateMachine.Id": (False, False, False, False),
+    "$states.context.Map.Item.Index": (False, False, False, False),
+    "$states.input.a": (True, False, False, False),
+    "$states.result": (True, False, False, False),
+    "$states.errorOutput": (True, False, False, False),
+    "$states.context.Task.Token": (True, True, False, False),
+    "$states.context.State.EnteredTime": (True, True, True, False),
+    "$states.context.State.RetryCount": (True, True, True, False),
+    "$states.context.State.Name": (True, True, True, True),
+    "$states.context.State": (True, True, True, True),
+    # Read whole, or another way, any part may be read.
+    "$states.context": (True, True, True, True),
+    "$states": (True, True, True, True),
+    "$states[0]": (True, True, True, True),
+    "$states[0].input": (True, True, True, True),
+    "$states.context.(Execution)": (True, True, True, True),
+    "$states.input(": (True, True, True, True),
+    "'$states.input'": (False, False, False, False),
+    "$x.states": (False, False, False, False),
+}
+
+
 @pytest.mark.parametrize(
-    "code, bound",
+    "function, part",
     [
-        # := binds the name for the rest of its block.
-        ("($v := 1; $v + 1)", {"v"}),
-        # A function's parameters take over variables of their names.
-        ("$map($xs, function($x, $i) { $x + $i })", {"x", "i"}),
-        # Inside an object's value, which the parser keeps in pairs.
-        ('{"k": ($v := 1; $v)}', {"v"}),
-        # @ and # in a path.
-        ("$xs@$e#$i.($e + $i)", {"e", "i"}),
-        # A read binds nothing.
-        ("$v + 1", set()),
-        # Nor does a string that looks like a binding.
-        ("'$v := 1'", set()),
+        (reads_own_states, 0),
+        (reads_own_context, 1),
+        (reads_state_name, 2),
+        (reads_the_name, 3),
     ],
 )
-def test_bound_names(code, bound):
-    found = facts(code)
-    assert found is not None
-    assert found.bound == bound
+def test_a_part_of_states_is_read_wherever_the_read_is(function, part):
+    for code, parts in STATES.items():
+        assert function(code) == parts[part], code
+        for forms in NESTED if not code.endswith("(") else []:
+            assert function(held(code, forms)) == parts[part], held(code, forms)
 
 
-@pytest.mark.parametrize(
-    "code, spelled",
-    [
-        ("'$n'", {"n"}),
-        ('"a $n and $m"', {"n", "m"}),
-        # A key of an object is a string too.
-        ('{"$k": 1}', {"k"}),
-        # A regular expression is text as well.
-        ("$match($s, /a$n/)", {"n"}),
-        # A read is not spelled.
-        ("$n & 'x'", set()),
-        # JSONata names do not start with a digit.
-        ("'$1'", set()),
-    ],
-)
-def test_spelled_names(code, spelled):
-    found = facts(code)
-    assert found is not None
-    assert found.spelled == spelled
+# Codes, with whether each evaluation may give another value, whether each
+# expression may, and whether what they read is not known.
+CHANGING = {
+    "$a + 1": (False, False, False),
+    "$random()": (True, False, False),
+    "$random": (True, False, False),
+    "$uuid() & $now()": (True, True, False),
+    "$millis()": (False, True, False),
+    "$eval('1')": (False, False, True),
+    "'$random()'": (False, False, False),
+    "($random := function() { 1 }; $random())": (False, False, False),
+    "random": (False, False, False),
+}
 
 
-def test_code_that_is_not_jsonata_has_no_facts():
-    # jsonata() takes any text, which Step Functions checks when it validates
-    # the definition.
-    assert facts("$f(") is None
+def test_what_moving_code_must_keep_is_what_its_calls_ask():
+    for (code, expected), forms in itertools.product(CHANGING.items(), NESTED):
+        found = sensitivity(held(code, forms))
+        assert (
+            found.evaluation_count,
+            found.evaluation_instance,
+            found.dependencies_unknown,
+        ) == expected
+        assert found.varies == any(expected)
+    for code in BROKEN:
+        found = sensitivity(code)
+        assert found.dependencies_unknown
+        assert found.evaluation_count == ("random" in code)
 
 
-@pytest.mark.parametrize(
-    "code, found",
-    [
-        ("$order.id", True),
-        ("($order := 1; $order + 1)", True),
-        # A string spells it, as the text of jsonata() may.
-        ("$uppercase('$order')", True),
-        ("$orders.id", False),
-        # What code the parser cannot read does with it is not known.
-        ("$x +", True),
-    ],
-)
-def test_code_that_reads_binds_or_spells_a_name_mentions_it(code, found):
-    assert mentions(code, "order") == found
+def test_code_changes_where_any_call_in_it_does():
+    for (code, expected), forms in itertools.product(CHANGING.items(), NESTED):
+        assert changes(held(code, forms)) == any(expected)
+    assert all(map(changes, BROKEN))
 
 
-@pytest.mark.parametrize(
-    "code, read",
-    [
-        ("$a and $b", {"a"}),
-        ("$c ? $a : $b", {"c"}),
-        ("-($t + $t)", {"t"}),
-        ('[$a, {"k": $b}]', {"a", "b"}),
-        ("$f($a)", {"f", "a"}),
-        ("($x := 1; $x + $a)", {"a"}),
-        ("$a.b[$c = 1]", {"a"}),
-        ("function($v) { $v + $a }", set()),
-        ("$string($n) & '$m'", {"string", "n"}),
-        # What code the parser cannot read reads is not known.
-        ("$x +", set()),
-    ],
-)
-def test_what_code_reads_every_time_it_is_evaluated(code, read):
-    assert always_read(code) == read
+def test_undefined_passes_through_arithmetic_alone():
+    """Where it is said to, evaluating the code with $x undefined does give
+    undefined."""
+    arithmetic = ["HERE", "HERE + 1", "2 * HERE", "$a - HERE", "HERE % $a"]
+    others = ["(HERE) & 'a'", "-(HERE)", "(HERE) = 1", "$type(HERE)", "[HERE]"]
+    others += ["(HERE).k", "$c ? (HERE) : 1", "$exists(HERE)"]
+    for one, other in itertools.product([*arithmetic, *others], repeat=2):
+        for name in ["x", "y"]:
+            code = other.replace("HERE", one.replace("HERE", f"${name}"))
+            found = propagation(code, "x")
+            if found is UndefinedPropagation.PROPAGATES:
+                assert name == "x"
+                bindings = {"a": 3, "c": True}
+                assert jsonata.Jsonata(code).evaluate(None, bindings) is None
+            if name == "x" and one in arithmetic[:1] and other in arithmetic:
+                assert found is UndefinedPropagation.PROPAGATES
+            if {one, other} & set(others):
+                assert found is UndefinedPropagation.UNKNOWN
+    assert propagation("$x +", "x") is UndefinedPropagation.UNKNOWN
 
 
-@pytest.mark.parametrize(
-    "code, most",
-    [
-        ("$y + 1", 0),
-        ("$x", 1),
-        ("[$x, $x]", 2),
-        ("$f($x)", 1),
-        ("$c ? $x : 1", 1),
-        ("$c ? $x", 1),
-        ("$x ? $x : $x", 2),
-        ("($v := $x; $v + $v)", 1),
-        ("($x := 1; $x + $x)", 0),
-        ("$x.a", 1),
-        # Each item reads it again: in a function, a filter, a grouping, a
-        # sort term, a step of a path after the first.
-        ("$map($r, function($i) { $x + $i })", math.inf),
-        ("$r[$x > 0]", math.inf),
-        ("$r{$x: 1}", math.inf),
-        ("$r^($x)", math.inf),
-        ("$r.($x)", math.inf),
-        # A parameter of the name is not the variable.
-        ("$map($r, function($x) { $x })", 0),
-        # What code the parser cannot read reads is not known.
-        ("$y +", math.inf),
-    ],
-)
-def test_how_often_code_may_read_a_variable(code, most):
-    assert most_reads(code, "x") == most
+def test_a_reference_without_an_item_is_rejected_where_no_form_gives_one():
+    codes = {
+        "foo": ("foo", None),
+        "$": ("$", None),
+        "$.foo": ("$", None),
+        "foo[0]": ("foo", None),
+        "$exists(foo)": ("foo", None),
+        "function() { foo }": ("foo", None),
+        # Rejected everywhere.
+        "$$": ("$$", "$$"),
+        "$x[$$.a = 1]": ("$$", "$$"),
+        # These give the item themselves, or need none.
+        "$x.foo": (None, None),
+        "$x.(foo)": (None, None),
+        "$x[foo]": (None, None),
+        "$x[$ > 1]": (None, None),
+        "$x{$string(a): foo}": (None, None),
+        "$x^(a)": (None, None),
+        "$string()": (None, None),
+        "'$ foo'": (None, None),
+        "$a + 1": (None, None),
+    }
+    for (code, (alone, given)), forms in itertools.product(codes.items(), NESTED):
+        expected = given if any(form.item for form in forms) else alone
+        assert unsupported_reference(held(code, forms)) == expected
+    assert all(unsupported_reference(code) is None for code in BROKEN)
 
 
-@pytest.mark.parametrize(
-    "code, value",
-    [
-        ("(2 - 2) * -1", 0),
-        ("$count([1, 2])", 2),
-        ("{'a': [1, 2]}.a[1]", 2),
-        ("false ? 1 : 2", 2),
-        ("1.5 * 2", 3),
-        ("2 > 1", True),
-        ("$append([1], [2])", [1, 2]),
-    ],
-)
-def test_code_that_reads_nothing_is_its_value(code, value):
-    assert constant(code) == (True, value)
+# Codes, with whether they may read the context where no form gives an item,
+# and where one does.
+CONTEXT = {
+    "$string()": (True, False),
+    "$exists($string())": (True, False),
+    "$substring($s, 1)": (True, False),
+    "$substring(1, 2)": (True, False),
+    "$split('b', 2)": (True, False),
+    "$fromMillis($n)": (True, False),
+    # -$n is a number or undefined, and undefined as the width leaves the
+    # first place to the context.
+    "$pad($s, -$n)": (True, False),
+    # Its arguments are not all written in the call.
+    "$pad(?, -10)": (True, False),
+    "$map($xs, $string)": (True, True),
+    "($f := $string; $f())": (True, True),
+    "$string($x)": (False, False),
+    "$substring($s, 1, 2)": (False, False),
+    "$split($v, '')": (False, False),
+    "$pad($s, -10)": (False, False),
+    "$s ~> $pad(-10)": (False, False),
+    "$formatNumber($x, '0.00')": (False, False),
+    "$fromMillis($millis() + 3600000)": (False, False),
+    "$match($text, /a/)": (False, False),
+    "$xs.$string()": (False, False),
+    "$xs[$string() = 'a']": (False, False),
+    "$a + 1": (False, False),
+}
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "$x + 1",
-        "$states.input",
-        "a",
-        "$random()",
-        # JSONata and jsonata-python may write or order these apart.
-        "$string(1)",
-        "'a' & 'b'",
-        "'a' < 'b'",
-        "1 / 3",
-        "9007199254740993 - 1",
-        # The deployment writes another text in the place of a placeholder.
-        "'${Name}' = 'a'",
-        # Undefined, and a failure, are left to happen where they are.
-        "{'a': 1}.b",
-        "1 / 0",
-    ],
-)
-def test_code_that_may_differ_or_reads_something_has_no_value_here(code):
-    assert constant(code) == (False, None)
+def test_the_context_is_read_where_an_argument_is_left_to_it():
+    for (code, (alone, given)), forms in itertools.product(CONTEXT.items(), NESTED):
+        expected = given if any(form.item for form in forms) else alone
+        assert reads_context(held(code, forms)) == expected, held(code, forms)
+    assert all(map(reads_context, BROKEN))
 
 
-@pytest.mark.parametrize(
-    "code, count, instance, unknown",
-    [
-        ("$a + 1", False, False, False),
-        ("$random()", True, False, False),
-        ("$uuid() & $now()", True, True, False),
-        ("$millis()", False, True, False),
-        ("$map($xs, $random)", True, False, False),
-        ("$eval('1')", False, False, True),
-        # What the parser cannot read may depend on anything; the names its
-        # text spells still count.
-        ("$foo(", False, False, True),
-        ("$random(", True, False, True),
-    ],
-)
-def test_what_moving_code_must_keep(code, count, instance, unknown):
-    found = sensitivity(code)
-    assert (
-        found.evaluation_count,
-        found.evaluation_instance,
-        found.dependencies_unknown,
-    ) == (count, instance, unknown)
-    assert found.varies == (count or instance or unknown)
+# Codes, with whether they are a path alone and whether they are one operand.
+SHAPES = {
+    "$x": (True, True),
+    "$states": (True, True),
+    "$a.b.c": (True, True),
+    "$x[0]": (False, False),
+    "$a.b[0]": (False, False),
+    "$": (False, True),
+    "$count($x)": (False, True),
+    "($v := 1; $v)": (False, True),
+    "($x or $y)": (False, True),
+    "'s'": (False, True),
+    "1.5": (False, True),
+    "true": (False, True),
+    "-1": (False, False),
+    "[1, 2]": (False, False),
+    '{"k": 1}': (False, False),
+    "$a + 1": (False, False),
+    "$a or $b": (False, False),
+    "('(') + (')')": (False, False),
+}
+SPACES = ["{}", " {} ", "\n{}"]
 
 
-@pytest.mark.parametrize(
-    "code, how",
-    [
-        ("$x", Strictness.ALWAYS),
-        ("$y", Strictness.NEVER),
-        ("$x ? $a : $b", Strictness.ALWAYS),
-        ("$c ? $x : $b", Strictness.CONDITIONAL),
-        ("$x or $a", Strictness.ALWAYS),
-        ("$a or $x", Strictness.CONDITIONAL),
-        ("$not($x)", Strictness.ALWAYS),
-        ("$x < $a and $a < $b", Strictness.ALWAYS),
-        ("$a < $b and $b < $x", Strictness.CONDITIONAL),
-        ("$x + 1", Strictness.ALWAYS),
-        ("$x.k", Strictness.ALWAYS),
-        ("$count($x)", Strictness.ALWAYS),
-        ("$max([$x, 1])", Strictness.ALWAYS),
-        # A divisor written as a variable is tested first; the dividend is
-        # read only where it is not zero.
-        ("$b = 0 ? $error('division by zero') : $x / $b", Strictness.CONDITIONAL),
-        ("$map($b, function($a) { $x })", Strictness.CONDITIONAL),
-        ("[$a, $x]", Strictness.ALWAYS),
-        ('{"k": $x}', Strictness.ALWAYS),
-        ("'n: ' & $string($x)", Strictness.ALWAYS),
-        ("[$a, $b]", Strictness.NEVER),
-    ],
-)
-def test_how_code_reads_a_variable(code, how):
-    assert strictness(code, "x") is how
-
-
-@pytest.mark.parametrize(
-    "code, how",
-    [
-        ("$x", UndefinedPropagation.PROPAGATES),
-        ("$x + 1", UndefinedPropagation.PROPAGATES),
-        ("$millis() / 1000 - $x", UndefinedPropagation.PROPAGATES),
-        ("$a * ($b % $x)", UndefinedPropagation.UNKNOWN),
-        ("$x & 'a'", UndefinedPropagation.UNKNOWN),
-        ("$x.k + 1", UndefinedPropagation.UNKNOWN),
-        ("-$x", UndefinedPropagation.UNKNOWN),
-        ("$x = 1", UndefinedPropagation.UNKNOWN),
-        ("$type($x)", UndefinedPropagation.UNKNOWN),
-        ("$y", UndefinedPropagation.UNKNOWN),
-    ],
-)
-def test_how_undefined_passes_through_code(code, how):
-    assert propagation(code, "x") is how
-
-
-@pytest.mark.parametrize(
-    "code, count",
-    [
-        ("$x", EvaluationCount(1, 1)),
-        ("$y", EvaluationCount(0, 0)),
-        ("$c ? $x : 1", EvaluationCount(0, 1)),
-        ("[$x, $x]", EvaluationCount(1, 2)),
-        ("$map($r, function($i) { $x })", EvaluationCount(0, None)),
-    ],
-)
-def test_how_often_code_evaluates_a_read(code, count):
-    assert evaluations(code, "x") == count
-
-
-@pytest.mark.parametrize(
-    "code, part, found",
-    [
-        ("$a.b + 1", "$a.b", True),
-        # The text holds it; the syntax tree does not.
-        ("$a.bc + 1", "$a.b", False),
-        # The syntax tree holds it; the text does not.
-        ("$x * ($a + 1)", "$a+1", True),
-        ("[$map($a.b, function($v) { $v })]", "($a.b)", True),
-        ("($v := $a + 1; $v)", "$a + 1", True),
-        # A path read further evaluates its start first, filters and all.
-        ("$count($a.b.c)", "$a.b", True),
-        ("$count($a.b[0].c)", "$a.b", True),
-        ("$a.c.b", "$a.b", False),
-        # A part that filters its last step is there only with the filter.
-        ("$count($a.b[0].c)", "$a.b[0]", True),
-        ("$count($a.b) + $a.b[1]", "$a.b[0]", False),
-        ("$a +", "$a", None),
-    ],
-)
-def test_what_evaluating_code_evaluates(code, part, found):
-    assert evaluates(code, part) is found
-
-
-def test_the_same_code_however_it_is_written():
-    assert same_code("$a+1", " ($a + 1) ")
-    assert not same_code("$a + 1", "1 + $a")
-    assert not same_code("$a +", "$a +")
-
-
-@pytest.mark.parametrize(
-    "first, second, expected",
-    [
-        ("$x.a >= 2", "$x.`a` > 2", "$x.`a` > 2"),
-        ("$入力.`a and b` < 2", "$入力.`a and b` < 3", "$入力.`a and b` < 2"),
-    ],
-)
-def test_the_stricter_numeric_condition_is_written_as_it_was(first, second, expected):
-    assert stronger_numeric_test(first, second) == expected
-
-
-@pytest.mark.parametrize(
-    "first, second",
-    [
-        ("$x > (", "$x > 2"),
-        ("$x", "$x > 2"),
-        ("$x = 1", "$x > 2"),
-        ("1 > 0", "$x > 2"),
-        ("$x > $n", "$x > 2"),
-        ("$x > '1'", "$x > '2'"),
-        ("$x > 1", "$y > 2"),
-        ("$x > 1", "$x < 3"),
-        ("$random() > 1", "$random() > 2"),
-        ("($x := 1; $x) > 0", "$x > 2"),
-        ("$ > 1", "$ > 2"),
-        ("$x[0] > 1", "$x[0] > 2"),
-        ("$x.a[0] > 1", "$x.a[0] > 2"),
-        ('$x.a{"k":1} > 1', '$x.a{"k":1} > 2'),
-        ("$x.$sum(a) > 1", "$x.$sum(a) > 2"),
-        ("$x[] > 1", "$x > 2"),
-        ("$x.a[] > 1", "$x.a > 2"),
-        ("$x > 1[]", "$x > 2"),
-        ("$x > 9007199254740992", "$x >= 9007199254740993"),
-        ("$x > -9007199254740992", "$x > -9007199254740993"),
-    ],
-)
-def test_other_conditions_keep_both_tests(first, second):
-    assert stronger_numeric_test(first, second) is None
-
-
-# A comment says nothing, wherever it stands and the code ends.
-@pytest.mark.parametrize(
-    "code, comment, end",
-    list(
-        product(
-            ["1", "$x.k", "'a' & $b", "$count([1, 2])", "($v := 1; $v)", "/a/"],
-            ["/* c */", "/**/", "/* c */ /* d */", "/* / * \n */"],
-            ["", " ", "\n"],
+def test_a_lone_variable_is_the_variable_and_nothing_more():
+    for code, space in itertools.product([*SHAPES, "$入力", "$x1"], SPACES):
+        alone = code in {"$x", "$states", "$入力", "$x1"}
+        expected = code[1:] if alone else None
+        assert (
+            lone_variable(space.format(code) if "{" not in code else code) == expected
         )
-    ),
-)
-def test_a_comment_leaves_the_tree_as_it_is(code: str, comment: str, end: str):
-    assert same_code(f"{code} {comment}{end}", code)
-    assert same_code(f"{comment} {code}{end}", code)
+    assert all(lone_variable(code) is None for code in BROKEN)
 
 
-@pytest.mark.parametrize(
-    "code", ["1 /*", "1 /* c", "1 /* c *", "/* c */", "/*", "1 /", ""]
-)
-def test_a_comment_never_closed_or_alone_has_no_tree(code: str):
-    assert tree_of(code) is None
+def test_a_path_alone_has_only_names():
+    for code, (path, _) in SHAPES.items():
+        assert path_alone(code) == path
+    assert not any(map(path_alone, BROKEN))
+
+
+def test_one_operand_needs_no_parentheses():
+    for code, (_, operand) in SHAPES.items():
+        assert atomic(code) == operand
+    assert not any(map(atomic, BROKEN))
+
+
+def test_code_looser_than_and_is_read_otherwise_without_parentheses():
+    """The oracle is the parser: `code and $z` is an and of the whole code, or
+    the and is inside it."""
+    codes = [*SHAPES, "$a and $b", "$a ? 1 : 2", "$v := 1", "$a = 'or'", "$a & $b"]
+    for code in codes:
+        tree = jsonata.Jsonata(f"{code} and $z").ast
+        assert looser_than_and(code) == (tree.type != "binary" or tree.value != "and")
+    assert all(map(looser_than_and, BROKEN))
+
+
+def test_what_is_built_is_an_array_or_an_object_with_nothing_after_it():
+    insides = ["", "1", "$a", "1, [2]"]
+    for inside, after in itertools.product(insides, ["", "[0]", " & ''", "{'a': 1}"]):
+        assert builds(f"[{inside}]{after}") == (after == "")
+    for value in ["1", "$a", "[1]"]:
+        assert builds(f'{{"k": {value}}}')
+        assert not builds(value.strip("[]"))
+        assert not builds(f'$f({{"k": {value}}})')
+    assert not any(map(builds, BROKEN))
+
+
+def test_a_read_is_found_where_it_is_in_the_text():
+    """Around it is a place that is an item, an operand or another; before and
+    after it are texts that read nothing."""
+    places = {
+        "$m": Place.OPERAND,
+        "$string($m)": Place.OPERAND,
+        "$m & ''": Place.OPERAND,
+        "[$m]": Place.ITEM,
+        "[[$m]]": Place.ITEM,
+        "[$m, 1]": Place.OTHER,
+        "$m.a": Place.OTHER,
+        "$m[0]": Place.OTHER,
+        "[$m[0]]": Place.OTHER,
+        "$m{'a': 1}": Place.OTHER,
+        "$x.$m": Place.OTHER,
+    }
+    before = ["", "$mm & ", "'$m' & ", "/* $m */ ", "'é😀' & "]
+    for (one, first), (other, second), start in itertools.product(
+        places.items(), places.items(), before
+    ):
+        code = f"{start}({one}) = ({other})"
+        found = reads_of(code, {"m"})
+        assert found is not None
+        assert [place for *_, place in found] == [first, second]
+        for begin, end, name, place in found:
+            assert name == "m"
+            assert code[begin:end] == ("[$m]" if place is Place.ITEM else "$m")
+        gaps = [found[0][0], found[1][0] - found[0][1]]
+        assert gaps[0] >= len(start) and gaps[1] > 0
+        assert reads_of(code, {"n"}) == []
+    assert reads_of("$m & $n", {"m", "n"}) == [
+        (0, 2, "m", Place.OPERAND),
+        (5, 7, "n", Place.OPERAND),
+    ]
+    assert all(reads_of(code, {"x"}) is None for code in BROKEN)
+
+
+def test_a_constant_is_what_python_computes():
+    """Operations on numbers that both languages mean the same way, one in
+    another."""
+    atoms = ["0", "2", "-3", "1.5"]
+    computes = {
+        "+": operator.add,
+        "-": operator.sub,
+        "*": operator.mul,
+        "=": operator.eq,
+        "!=": operator.ne,
+        "<": operator.lt,
+        "<=": operator.le,
+        ">": operator.gt,
+        ">=": operator.ge,
+    }
+    numeric = list(computes)[:3]
+    for a, first, b, second, c in itertools.product(
+        atoms, numeric, atoms, computes, atoms
+    ):
+        code = f"({a} {first} {b}) {second} {c}"
+        inner = computes[first](float(a), float(b))
+        value = computes[second](inner, float(c))
+        if isinstance(value, float) and not value.is_integer():
+            # One that is not whole is left for JSONata to write.
+            assert constant(code) == (False, None)
+        else:
+            assert constant(code) == (True, value), code
+            assert type(constant(code)[1]) is not float
+    for code, value in {
+        "$count([1, 2])": 2,
+        "{'a': [1, 2]}.a[1]": 2,
+        "false ? 1 : 2": 2,
+        "$append([1], [2])": [1, 2],
+        "true and (1 = 2)": False,
+    }.items():
+        assert constant(code) == (True, value)
+        # Each caller gets a value of its own.
+        assert constant(code)[1] is not constant(code)[1] or not isinstance(value, list)
+
+
+def test_code_that_reads_something_or_may_differ_is_no_constant():
+    codes = ["$x + 1", "$states.input", "a", "$random()", "$string(1)", "'a' & 'b'"]
+    codes += ["'a' < 'b'", "1 / 3", "9007199254740993 - 1", "'${Name}' = 'a'"]
+    codes += ["{'a': 1}.b", "1 / 0"]
+    for code, around in itertools.product(codes, ["HERE", "[HERE]", "(HERE)"]):
+        if (code, around) != ("{'a': 1}.b", "[HERE]"):
+            assert constant(around.replace("HERE", code)) == (False, None)
+    assert all(constant(code) == (False, None) for code in BROKEN)
+
+
+def test_code_evaluates_each_code_it_holds_however_it_is_spaced():
+    parts = {"$a.b": "( $a.b )", "$a + 1": "$a+1", "$f($a)": "($f( $a ))"}
+    for (part, other), forms in itertools.product(parts.items(), NESTED):
+        code = held(part, forms)
+        assert evaluates(code, part) is True
+        assert evaluates(code, other) is True
+        for absent in ["$a.c", "$a + 2", "$g($a)", "$a.b.c", "$a.b[0]"]:
+            assert evaluates(code, absent) is False
+    # A path read further evaluates its start first, filters and all.
+    for after in ["", ".c", "[0]", "[0].c", "{'a': 1}"]:
+        assert evaluates(f"$count($a.b{after})", "$a.b") is True
+        filtered = after.startswith("[0]")
+        assert evaluates(f"$count($a.b{after})", "$a.b[0]") is filtered
+    assert evaluates("$a.bc + 1", "$a.b") is False
+    assert evaluates("$a.c.b", "$a.b") is False
+    for code in BROKEN:
+        assert evaluates(code, "$x") is evaluates("$x", code) is None
+
+
+def test_a_comment_says_nothing_wherever_it_stands_and_the_code_ends():
+    codes = ["1", "$x.k", "'a' & $b", "$count([1, 2])", "($v := 1; $v)", "/a/"]
+    comments = ["/* c */", "/**/", "/* c */ /* d */", "/* / * \n */"]
+    for code, comment, end in itertools.product(codes, comments, ["", " ", "\n"]):
+        for commented in [f"{code} {comment}{end}", f"{comment} {code}{end}"]:
+            assert same_code(commented, code), commented
+            assert constant(commented) == constant(code), commented
+
+
+def test_code_that_is_broken_or_only_a_comment_has_no_tree():
+    for code in [*BROKEN, "/* c */", "/*", "1 /", ""]:
+        assert tree_of(code) is None, code
+
+
+def test_the_same_code_is_the_same_however_it_is_written():
+    written = [
+        ["$a + 1", "$a+1", " ($a + 1) ", "$a /* one */ + 1"],
+        ["1 + $a", "(1)+$a"],
+        ["$a.b", "($a).b", "$a.`b`"],
+        ["$a.b[0]"],
+        ["'a'", '"a"'],
+        ["$f($a, 1)", "$f( $a,1 )"],
+    ]
+    for one, other in itertools.product(range(len(written)), repeat=2):
+        for first, second in itertools.product(written[one], written[other]):
+            assert same_code(first, second) == (one == other), (first, second)
+    assert not any(same_code(code, code) for code in BROKEN)
+
+
+# Paths a numeric test may be of, and what is no plain test of one.
+PATHS = ["$x", "$x.a", "$x.`a and b`", "$入力.a"]
+ORDERS = [">", ">=", "<", "<="]
+BOUNDS = [-2, 0, 1.5, 3]
+NOT_PLAIN = ["$x > (", "$x", "$x = 1", "1 > 0", "$x > $n", "$x > '1'", "$ > 1"]
+NOT_PLAIN += ["$random() > 1", "($x := 1; $x) > 0", "$x[0] > 1", "$x.a[0] > 1"]
+NOT_PLAIN += ['$x.a{"k":1} > 1', "$x.$sum(a) > 1", "$x[] > 1", "$x.a[] > 1"]
+NOT_PLAIN += ["$x > 1[]", "$x > 9007199254740992", "$x > -9007199254740992"]
+
+
+def holds(code: str, value: object) -> object:
+    """What the test gives where the end of its path is a value, or an error."""
+    data = {"x": value, "入力": value}
+    if "." in code.split()[0]:
+        data = {name: {"a": value, "a and b": value} for name in data}
+    try:
+        return jsonata.Jsonata(code).evaluate(None, data)
+    except jsonata.JException as exc:
+        return exc.error
+
+
+VALUES = [-3, -2, -1, 0, 1, 1.5, 2, 3, 4, None, "1", True]
+
+
+def test_the_opposite_of_a_numeric_test_fails_and_is_undefined_alike():
+    for path, order, bound in itertools.product(PATHS, ORDERS, BOUNDS):
+        code = f"{path} {order} {bound}"
+        opposite = opposite_numeric_test(code)
+        assert opposite is not None
+        # The operands are written as they were.
+        assert opposite.startswith(f"{path} ") and opposite.endswith(f" {bound}")
+        for value in VALUES:
+            one, other = holds(code, value), holds(opposite, value)
+            assert other == (not one if isinstance(one, bool) else one)
+    assert all(opposite_numeric_test(code) is None for code in NOT_PLAIN)
+
+
+def test_the_stronger_of_two_tests_holds_only_where_both_do():
+    tests = list(itertools.product(PATHS[:3], ORDERS, BOUNDS))
+    for (path, order, bound), (other, second, limit) in itertools.product(
+        tests, repeat=2
+    ):
+        one, two = f"{path} {order} {bound}", f"{other} {second} {limit}"
+        stronger = stronger_numeric_test(one, two)
+        if path != other or order[0] != second[0]:
+            assert stronger is None
+            continue
+        assert stronger in {one, two}
+        for value in [-3, -2, -1, 0, 1, 1.5, 2, 3, 4]:
+            both = holds(one, value) and holds(two, value)
+            assert holds(stronger, value) == both
+    for code in NOT_PLAIN:
+        assert stronger_numeric_test(code, "$x > 2") is None
+        assert stronger_numeric_test("$x > 2", code) is None
+        assert stronger_numeric_test(code, code) is None
+    # A name in backquotes is the name.
+    assert stronger_numeric_test("$x.a >= 2", "$x.`a` > 2") == "$x.`a` > 2"

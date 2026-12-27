@@ -1,10 +1,17 @@
 version = 1
 revision = 5
 requires-python = ">=3.11"
+resolution-markers = [
+    "python_full_version >= '3.12'",
+    "python_full_version < '3.12'",
+]
 
 [options]
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P1D"
+
+[options.exclude-newer-package]
+footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
 name = "botocore"
@@ -162,6 +169,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bf/89/780e11f9588d9e7128a3f87788354c7946a9cbb1401ad38a48c4db9a4f07/execnet-2.1.2.tar.gz", hash = "sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd", size = 166622, upload-time = "2025-11-12T09:56:37.75Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ab/84/02fc1827e8cdded4aa65baef11296a9bbe595c474f0d6d758af082d849fd/execnet-2.1.2-py3-none-any.whl", hash = "sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec", size = 40708, upload-time = "2025-11-12T09:56:36.333Z" },
+]
+
+[[package]]
+name = "footfault"
+version = "0.18.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e7/fc/a2bdaab86628a2ecd0ab9e2a89ec45689447d4c798d84bfb00e5a73945bb/footfault-0.18.0.tar.gz", hash = "sha256:008f3695b478e6b33c7017f88e608b9c55d0d6ace815a3260b3df2590344aa15", size = 147491, upload-time = "2026-12-27T16:45:21.271Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/78/79/72a14f832198b4ed626dbfd207436b2c7a71f8ec01047d37384c7a517328/footfault-0.18.0-py3-none-any.whl", hash = "sha256:b295221be22f370731b6706a18fbf570b70c5c3052aee8e677f3778d5fd7522e", size = 69248, upload-time = "2026-12-27T16:45:20.047Z" },
 ]
 
 [[package]]
@@ -396,6 +412,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "footfault", marker = "python_full_version >= '3.12'" },
     { name = "hypothesis" },
     { name = "jsonata-python" },
     { name = "pip-licenses" },
@@ -413,6 +430,7 @@ provides-extras = ["testing"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "footfault", marker = "python_full_version >= '3.12'", specifier = "==0.18.0" },
     { name = "hypothesis", specifier = "==6.179.0" },
     { name = "jsonata-python", specifier = "==0.7.2" },
     { name = "pip-licenses", specifier = "==6.0.2" },

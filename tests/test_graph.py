@@ -1,59 +1,134 @@
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
+"""The names states get: each used once, within the 80 characters Step
+Functions allows, and given as if only the states that remain had been made."""
 
-from sfnx.graph import Graph, renaming
+import itertools
+from collections.abc import Iterator
 
+import pytest
 
-def test_a_name_taken_again_moves_to_the_end_of_what_is_taken():
-    graph = Graph()
-    graph.add("x", {"Type": "Pass"})
-    graph.add("y", {"Type": "Pass"})
-    # The x state is undone, as a checkpoint does, and taken again.
-    del graph.states["x"]
-    graph.names.discard("x")
-    graph.add("x", {"Type": "Pass"})
-    assert list(graph.taken) == ["y", "x"]
+from sfnx.graph import MAX_NAME, renaming, serial_name, serialed
+from tests.machines import Picks
+
+LONG = "send " + "a" * 80
+BASES = ["x", "x_2", "return", "入力", "send", LONG, "send " + "a" * 73, "v" * 80]
 
 
-@settings(max_examples=500, derandomize=True, database=None, deadline=None)
-@example([("", "send " + "a" * 73, i not in {0, 2}) for i in range(12)])
-@given(
-    st.lists(
-        st.tuples(
-            st.sampled_from(("", "f.", "f", "g.", "入力.")),
-            st.sampled_from(
-                ("x", "X", "x_2", "x_3", "fx", "f.x", "return", "send " + "a" * 80)
-            ),
-            st.booleans(),
-        ),
-        max_size=100,
-    )
-)
-def test_renaming_matches_rebuilding_only_the_surviving_states(operations):
-    names, taken, kept = set(), {}, set()
+def test_a_name_is_free_and_has_the_least_serial():
+    """The name is the base with its prefix, or that with a serial from 2, and
+    every name with a lower one is taken."""
+    for prefix, base in itertools.product(["", "f.", "入力."], BASES):
+        # What a base too long for its serial gives way to.
+        stems = [prefix + base, prefix + base.split(" ")[0]]
+        near = [name for stem in stems for name in (stem, f"{stem}_2", f"{stem}_4")]
+        for taken in itertools.product([False, True], repeat=len(near)):
+            names = set(itertools.compress(near, taken))
+            before = set(names)
+            try:
+                name = serial_name(prefix, base, names)
+            except ValueError as exc:
+                # Only a variable or a function named too long has no name.
+                assert "use a shorter" in str(exc)
+                assert " " not in base or len(stems[1]) + 2 > MAX_NAME
+                assert len(stems[0]) + 2 > MAX_NAME
+                continue
+            assert names == before
+            assert name not in names
+            assert len(name) <= MAX_NAME
+            stem, _, serial = name.rpartition("_")
+            if name not in stems:
+                assert stem in stems
+                assert int(serial) >= 2
+                lower = [f"{stem}_{n}" for n in range(2, int(serial))]
+                assert names >= {stem, *lower}
+            if not name.startswith(stems[0]):
+                full = [f"{stems[0]}_{n}" for n in range(2, 9)]
+                free = next(n for n in [stems[0], *full] if n not in names)
+                assert len(free) > MAX_NAME
+
+
+def test_a_name_too_long_is_refused():
+    for prefix, base in [("", "v" * 81), ("f" * 80 + ".", "x"), ("f" * 80, "a b")]:
+        with pytest.raises(ValueError, match="longer than 80 characters; use a short"):
+            serial_name(prefix, base, set())
+
+
+def test_the_first_free_serial_is_found_from_any_lower_one():
+    """A search resumed from the serial the last one ended at gives the name
+    a search from the beginning gives, where names only grow."""
+    for prefix, base in itertools.product(["", "f."], ["x", "x_2", "send a", LONG]):
+        stem = prefix + base
+        for kept in itertools.product([False, True], repeat=5):
+            numbered = [stem, *(f"{stem}_{n}" for n in range(2, 6))]
+            names = set(itertools.compress(numbered, kept))
+            free = next(n for n in [*numbered, f"{stem}_6"] if n not in names)
+            assert serialed(prefix, base, names) == free
+            for start in range(1, [*numbered, free].index(free) + 2):
+                serials = {stem: start}
+                assert serialed(prefix, base, names, serials) == free
+                assert free == (
+                    stem if serials[stem] == 1 else f"{stem}_{serials[stem]}"
+                )
+
+
+# Bases that are cut to one action share its serials.
+SHARED = [(LONG, True), ("send " + "b" * 80, True), ("send", False), ("send_2", True)]
+
+
+def named(prefix: str, base: str, names: set[str]) -> str:
+    """The name for a base among names taken, as the docstrings of graph say:
+    the first free one within 80 characters, of the base or, where a serial
+    makes that too long, of the action it starts with."""
+    for stem in dict.fromkeys([prefix + base, prefix + base.split(" ")[0]]):
+        serials = (f"{stem}_{n}" for n in itertools.count(2))
+        free = next(n for n in itertools.chain([stem], serials) if n not in names)
+        if len(free) <= 80:
+            return free
+    raise AssertionError("no base here is an action too long to name")
+
+
+PREFIXES = ["", "f.", "f", "g.", "入力."]
+STARTS = ["x", "X", "x_2", "x_3", "fx", "f.x", "return", LONG]
+
+
+def operations() -> Iterator[list[tuple[str, str, bool]]]:
+    """States named one after another, each with whether it is kept: every way
+    a few are, and many whose names meet."""
+    few = list(itertools.product(["", "f."], ["x", "x_2", "send"], [False, True]))
+    for size in range(4):
+        yield from map(list, itertools.product(few, repeat=size))
+    yield [("", "send " + "a" * 73, i not in {0, 2}) for i in range(12)]
+    yield [("", base, keep) for base, keep in SHARED]
+    yield [("", base, True) for base, _ in SHARED]
+    for seed in range(500):
+        pick = Picks(seed)
+        yield [
+            (pick.choice(PREFIXES), pick.choice(STARTS), pick.random() < 0.5)
+            for _ in range(pick.randint(4, 100))
+        ]
+
+
+def test_renaming_gives_the_names_the_kept_states_have_without_the_others():
+    for given in operations():
+        renaming_holds(given)
+
+
+def renaming_holds(operations: list[tuple[str, str, bool]]) -> None:
+    taken: dict[str, tuple[str, str]] = {}
+    kept: set[str] = set()
     for prefix, base, keep in operations:
-        graph = Graph(prefix, names, taken)
-        name = graph.add(base, {"Type": "Succeed"})
+        name = named(prefix, base, set(taken))
+        taken[name] = (prefix, base)
         if keep:
             kept.add(name)
-    # Rebuild with Graph's ordinary allocation, which can also handle
-    # rollbacks, using only the surviving states in their original order.
-    fresh_names, expected = set(), {}
+    fresh: set[str] = set()
+    expected = {}
     for old, (prefix, base) in taken.items():
         if old in kept:
-            new = Graph(prefix, fresh_names).add(base, {"Type": "Succeed"})
+            new = named(prefix, base, fresh)
+            fresh.add(new)
             if new != old:
                 expected[old] = new
+    given_taken, given_kept = dict(taken), set(kept)
     assert renaming(taken, kept) == expected
-
-
-def test_shortened_actions_share_serials_across_their_long_bases():
-    names, taken = set(), {}
-    for base in ("send " + "a" * 80, "send " + "b" * 80, "send", "send_2"):
-        Graph("", names, taken).add(base, {"Type": "Succeed"})
-    assert renaming(taken, names) == {}
-    kept = names - {"send"}
-    assert renaming(taken, kept) == {
-        "send_2": "send",
-        "send_3": "send_2",
-    }
+    assert (taken, kept) == (given_taken, given_kept)
+    assert renaming(taken, set(taken)) == {}

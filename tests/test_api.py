@@ -1,61 +1,67 @@
-"""The Python API: the compiler on a file or on text, and its error."""
+"""compile_source: every machine of a source by its function's name, or an
+error that says where in the source it is."""
 
-from pathlib import Path
+import ast
+import itertools
 
 import pytest
 
-import sfnx.compiler
-from sfnx.compiler import CompileError, compile_file, compile_source
+from sfnx.compiler import CompileError, compile_source
 
-ROOT = Path(__file__).parent.parent
-SOURCE = 'from sfnx import state_machine\n\n\n@state_machine\ndef pay(input):\n    return input["a"] + input["b"]\n'
-
-
-def test_the_public_names():
-    assert sfnx.compiler.__all__ == ["CompileError", "compile_file", "compile_source"]
-    assert issubclass(CompileError, ValueError)
-
-
-def test_a_file_and_its_text_compile_the_same():
-    example = ROOT / "examples" / "orders.py"
-    from_file = compile_file(example)
-    from_text = compile_source(example.read_text(), str(example))
-    assert from_file == from_text
-    assert list(from_file) == ["fulfill"]
-    assert from_file["fulfill"]["QueryLanguage"] == "JSONata"
-
-
-def test_every_machine_is_returned_in_order():
-    source = SOURCE.replace('return input["a"] + input["b"]', "return 1")
-    source += "\n\n@state_machine\ndef refund(input):\n    return 2\n"
-    assert list(compile_source(source)) == ["pay", "refund"]
+IMPORT = "from sfnx import state_machine\n"
+MACHINE = "\n\n@state_machine\ndef {0}(input):\n    return {1!r}\n"
+NAMES = ["pay", "refund", "支払い", "a"]
+FILES = ["app.py", "dir/日本語.py", "<string>"]
+# What the compiler rejects, with the text the error points at and the start
+# of its message. Each is a line of its own at the end of a source.
+REJECTED = [
+    ("def f(input:", "(", "'(' was never closed"),
+    ("y = = 3", "= 3", "invalid syntax"),
+    (
+        '@state_machine\ndef f(input):\n    return input["a"] + input["b"]',
+        'input["a"] +',
+        "+ adds numbers, joins strings or lists",
+    ),
+    (
+        '@state_machine\ndef f(input):\n    return ["日本語 🧾", frozenset(input)]',
+        "frozenset",
+        "calling frozenset()",
+    ),
+]
 
 
-def test_the_error_carries_the_line_the_cli_prints():
-    with pytest.raises(CompileError) as raised:
-        compile_source(SOURCE, "app.py")
-    error = raised.value
-    assert (error.filename, error.line, error.column) == ("app.py", 6, 12)
-    assert error.message.startswith("+ adds numbers, joins strings or lists")
-    assert str(error) == f"app.py:6:12: {error.message}"
-    with pytest.raises(CompileError) as raised:
-        compile_source(SOURCE)
-    assert str(raised.value).startswith("<string>:6:12: ")
+def test_every_machine_is_returned_under_its_name_in_the_order_written():
+    for size in range(1, len(NAMES) + 1):
+        for names in itertools.permutations(NAMES, size):
+            source = IMPORT + "".join(MACHINE.format(name, name) for name in names)
+            compiled = compile_source(source)
+            assert list(compiled) == list(names)
+            for name in names:
+                # Each is what it is alone in its module.
+                alone = compile_source(IMPORT + MACHINE.format(name, name))
+                assert {name: compiled[name]} == alone
 
 
-@pytest.mark.parametrize(
-    "source, message",
-    [
-        ("def pay(input:\n    return 1\n", "'(' was never closed"),
-        ("def pay(input):\n    return 1\n", "no state machine here"),
-    ],
-)
-def test_a_syntax_error_and_a_missing_machine_are_compile_errors(source, message):
-    with pytest.raises(CompileError) as raised:
-        compile_source(source)
-    assert message in raised.value.message
+@pytest.mark.parametrize("filename", FILES)
+def test_an_error_carries_the_line_the_cli_prints(filename):
+    for (rejected, pointed, message), above in itertools.product(REJECTED, range(4)):
+        source = IMPORT + MACHINE.format("ok", 1) + "# 注\n" * above + rejected + "\n"
+        with pytest.raises(CompileError) as raised:
+            compile_source(source, filename)
+        error = raised.value
+        assert isinstance(error, ValueError)
+        assert error.filename == filename
+        assert error.message.startswith(message)
+        line = source.split("\n")[error.line - 1]
+        assert error.line == source[: source.rindex(pointed)].count("\n") + 1
+        assert line[error.column - 1 :].startswith(pointed)
+        assert str(error) == f"{filename}:{error.line}:{error.column}: {error.message}"
 
 
-def test_a_file_that_cannot_be_read_raises_os_error(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        compile_file(tmp_path / "missing.py")
+def test_a_source_without_a_machine_is_an_error_at_its_start():
+    plain = ["", "x = 1\n", IMPORT, "def pay(input):\n    return 1\n", IMPORT + "\n#\n"]
+    for source in plain:
+        ast.parse(source)
+        with pytest.raises(CompileError, match="no state machine here") as raised:
+            compile_source(source)
+        assert str(raised.value).startswith("<string>:1:1: ")

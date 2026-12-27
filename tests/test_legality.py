@@ -1,8 +1,11 @@
+"""What each check of a move says: whether the move is refused, and why, over
+the states, the values and the codes that differ in what the check asks."""
+
+import copy
+import itertools
 import logging
 
-import pytest
-
-from sfnx.expressions import expression
+from sfnx.expressions import expression, literal
 from sfnx.legality import (
     BLANKET,
     PROOF,
@@ -10,260 +13,353 @@ from sfnx.legality import (
     Field,
     Read,
     Reject,
+    assigned_value,
     captures,
     context_invariant,
     dependencies_known,
     evaluated_as_before,
     evaluated_once,
+    expressions_in,
+    failsafe,
     failure_escapes,
+    failure_kept,
     fields_of,
+    may_fold,
     read_at_most_once,
+    reads_as,
     refused,
     resolve_reads,
+    retries_evaluation,
+    takes_evaluation,
 )
+from sfnx.testing import evaluate
 
 INPUT = "$states.context.Execution.Input"
-TASK = {"Type": "Task", "Resource": "arn:aws:states:::lambda:invoke"}
-MAY_FAIL = expression(f"{INPUT}.a")
 SAFE = expression("$exists($a)", defined=True, total=True)
+UNDEFINED = expression("$a.b", total=True)
+FAILING = expression("$a + 1", defined=True)
+RANDOM = expression("$random()", defined=True, total=True)
+NOW = expression("$now()", defined=True, total=True)
+UNKNOWN = expression("$eval('1')")
+# Handlers, with whether they take a failure of an expression: only States.ALL
+# and States.QueryEvaluationError do (measured).
+HANDLERS = {
+    (): False,
+    ("Declined",): False,
+    ("States.TaskFailed", "States.Timeout"): False,
+    ("States.ALL",): True,
+    ("Declined", "States.QueryEvaluationError"): True,
+}
 
 
-@pytest.mark.parametrize(
-    "handlers, value, reason",
-    [
-        # Nothing takes a failure of an expression: it ends the execution.
-        ({}, MAY_FAIL, None),
-        ({"Catch": [{"ErrorEquals": ["Declined"], "Next": "x"}]}, MAY_FAIL, None),
-        ({"Retry": [{"ErrorEquals": ["States.TaskFailed"]}]}, MAY_FAIL, None),
-        # A catcher or a retrier for States.ALL or States.QueryEvaluationError
-        # would take it, unless nothing can fail.
-        (
-            {"Catch": [{"ErrorEquals": ["States.ALL"], "Next": "x"}]},
-            MAY_FAIL,
-            Reject.HANDLER_TAKES_FAILURE,
-        ),
-        (
-            {"Retry": [{"ErrorEquals": ["States.QueryEvaluationError"]}]},
-            MAY_FAIL,
-            Reject.HANDLER_TAKES_FAILURE,
-        ),
-        ({"Catch": [{"ErrorEquals": ["States.ALL"], "Next": "x"}]}, SAFE, None),
-        ({"Catch": [{"ErrorEquals": ["States.ALL"], "Next": "x"}]}, [1, "a"], None),
-    ],
-)
-def test_where_a_failure_ends_the_execution_as_it_did(handlers, value, reason):
-    assert failure_escapes({**TASK, **handlers}, value) is reason
+def handled(field: str, errors: tuple[str, ...]) -> dict[str, object]:
+    return {field: [{"ErrorEquals": [error]} for error in errors]} if errors else {}
 
 
-@pytest.mark.parametrize(
-    "code, differs, reason",
-    [
-        # The execution's input reads alike in every state.
-        (f"{INPUT}.a", Differs.STATES, None),
-        ("$states.input.a", Differs.STATES, Reject.STATE_CONTEXT_CHANGES),
-        ("$states.input.a", Differs.CONTEXT, None),
-        (
-            "$states.context.State.EnteredTime",
-            Differs.CONTEXT,
-            Reject.STATE_CONTEXT_CHANGES,
-        ),
-        ("$states.context.State.EnteredTime", Differs.STATE, Reject.STATE_NAME_READ),
-        ("$states.context.Task.Token", Differs.STATE, None),
-        # One state in the place of another that does the same: only the
-        # name differs, which a read of the State part as a whole may read.
-        ("$states.context.State.EnteredTime", Differs.NAME, None),
-        ("$states.context.State.RetryCount", Differs.NAME, None),
-        ("$states.context.State.Name", Differs.NAME, Reject.NAME_READ),
-        ("$states.context.State", Differs.NAME, Reject.NAME_READ),
-        ("$states.context", Differs.NAME, Reject.NAME_READ),
-    ],
-)
-def test_what_reads_the_same_of_states_where_it_goes(code, differs, reason):
-    assert context_invariant([code], differs) is reason
+def test_a_handler_takes_a_failure_of_an_expression_by_its_name():
+    for (catch, one), (retry, two) in itertools.product(HANDLERS.items(), repeat=2):
+        state = {**handled("Catch", catch), **handled("Retry", retry)}
+        assert takes_evaluation(state, "Catch") == one
+        assert takes_evaluation(state, "Retry") == two
 
 
-def test_the_values_an_assign_gives_what_code_reads():
-    assign = {"a": expression(f"{INPUT}.a"), "b": 1, "c": expression("$x")}
-    values = resolve_reads(assign, ["$a + $b"], "here")
-    assert values is not None
-    assert {n: v.code for n, v in values.items()} == {"a": f"{INPUT}.a", "b": "1"}
-    everything = resolve_reads(assign, None, "here")
-    assert everything is not None and everything.keys() == {"a", "b", "c"}
+def test_a_retrier_that_takes_a_failure_of_an_expression_evaluates_again():
+    for (catch, _), (retry, takes) in itertools.product(HANDLERS.items(), repeat=2):
+        state = {**handled("Catch", catch), **handled("Retry", retry)}
+        assert retries_evaluation(state) == takes
 
 
-def test_an_assign_that_is_no_one_expression_is_refused(caplog):
-    caplog.set_level(logging.DEBUG, "sfnx.legality")
-    assign = {"a": {"k": expression("$x")}}
-    assert resolve_reads(assign, ["$a"], "here") is None
-    assert "here: UNRESOLVED_READ (proof)" in caplog.text
+def test_what_follows_folds_where_no_handler_takes_its_failure():
+    for (catch, one), (retry, two) in itertools.product(HANDLERS.items(), repeat=2):
+        state = {**handled("Catch", catch), **handled("Retry", retry)}
+        assert may_fold(state) == (not one and not two)
 
 
-@pytest.mark.parametrize(
-    "holder, reason",
-    [
-        ({"Output": "{% $a + 1 %}"}, None),
-        # A function whose parameter the value reads, a binding of the name,
-        # and a string that spells it.
-        ({"Output": "{% function($x) { $a + $x } %}"}, Reject.NAME_CAPTURE),
-        ({"Output": "{% ($a := 2; $a) %}"}, Reject.NAME_CAPTURE),
-        ({"Output": "{% '$a' & $a %}"}, Reject.NAME_CAPTURE),
-    ],
-)
-def test_where_a_value_would_be_read_otherwise(holder, reason):
-    assert captures(holder, {"a": expression("$x + 1", frozenset({"x"}))}) is reason
+# Fields, with whether nothing in them can fail or be undefined.
+FIELDS = [
+    (SAFE, True),
+    (UNDEFINED, False),
+    (FAILING, False),
+    (literal("a"), True),
+    ("text", True),
+    (1, True),
+    (None, True),
+    ("{% $x %}", False),
+]
 
 
-@pytest.mark.parametrize("read", ["$a", "$xs[$a]"])
-def test_a_value_that_may_read_the_context_is_not_written_in(read):
-    """Read where the context is the same or in a filter alike: the value is
-    kept out wherever the variable is read."""
-    value = expression("$exists($string()) ? 1 : 0")
-    holder = {"Output": f"{{% {read} %}}"}
-    assert captures(holder, {"a": value}) is Reject.READS_CONTEXT
+def test_a_field_is_failsafe_where_everything_in_it_is():
+    for (one, first), (other, second) in itertools.product(FIELDS, repeat=2):
+        assert failsafe(one) == first
+        for held in [[one, other], {"a": one, "b": [other]}]:
+            assert failsafe(held) == (first and second)
+
+
+def test_a_failure_escapes_where_nothing_takes_it_or_there_is_none():
+    for (errors, takes), field, (value, safe) in itertools.product(
+        HANDLERS.items(), ["Catch", "Retry"], FIELDS
+    ):
+        reason = failure_escapes(handled(field, errors), value)
+        assert reason is (Reject.HANDLER_TAKES_FAILURE if takes and not safe else None)
+
+
+# Codes, with what of $states they read that is not the same: where every
+# part of the state's own differs, where the context's do, where only the
+# State part does, and where only the name does.
+READS = {
+    f"{INPUT}.a": (False, False, False, False),
+    "$states.input.a": (True, False, False, False),
+    "$states.context.Task.Token": (True, True, False, False),
+    "$states.context.State.EnteredTime": (True, True, True, False),
+    "$states.context.State.RetryCount": (True, True, True, False),
+    "$states.context.State.Name": (True, True, True, True),
+    "$states.context.State": (True, True, True, True),
+    "$states.context": (True, True, True, True),
+}
+
+
+def test_code_reads_the_same_where_nothing_it_reads_differs():
+    reasons = {
+        Differs.STATES: Reject.STATE_CONTEXT_CHANGES,
+        Differs.CONTEXT: Reject.STATE_CONTEXT_CHANGES,
+        Differs.STATE: Reject.STATE_NAME_READ,
+        Differs.NAME: Reject.NAME_READ,
+    }
+    for (one, first), (other, second) in itertools.product(READS.items(), repeat=2):
+        for position, (differs, reason) in enumerate(reasons.items()):
+            read = first[position] or second[position]
+            assert context_invariant([one, other], differs) is (
+                reason if read else None
+            )
+    assert all(context_invariant([], differs) is None for differs in Differs)
+
+
+def test_what_reads_what_is_written_out():
+    known = ["$a + 1", "$random()", "$now()", "'$eval'"]
+    unknown = ["$eval('1')", "$map($x, $eval)", "$a +"]
+    for one, other in itertools.product([*known, *unknown], repeat=2):
+        reason = dependencies_known([one, other])
+        assert (reason is None) == (one in known and other in known)
+        assert reason in {None, Reject.DEPENDENCIES_UNKNOWN}
+
+
+# Codes, with how a value read for $x in them fails: as the code itself where
+# undefined passes through, and where the code reads it every time.
+KEEPING = {
+    "$x": (True, True),
+    "$x + 1": (True, True),
+    "$string($x)": (False, True),
+    "[$x]": (False, True),
+    "$x = 1": (False, True),
+    "$c ? $x : 1": (False, False),
+    "$c and $x": (False, False),
+    "1": (False, False),
+}
+
+
+def test_a_failure_is_kept_where_the_code_fails_with_the_value():
+    values = {SAFE: (True, True), FAILING: (False, True), UNDEFINED: (False, False)}
+    for (code, (passes, always)), (value, (safe, defined)) in itertools.product(
+        KEEPING.items(), values.items()
+    ):
+        kept = safe or passes or (defined and always)
+        assert failure_kept(code, {"x": value}) is (
+            None if kept else Reject.DROPS_FAILURE
+        )
+        # One value that is dropped refuses, whichever it is.
+        for other in [{"y": SAFE, "x": value}, {"x": value, "y": SAFE}]:
+            assert (failure_kept(code, other) is None) == kept
+
+
+def test_each_field_is_before_or_after_the_effect_of_its_state():
+    evaluated = {
+        "Task": (["Arguments", "TimeoutSeconds"], ["Assign", "Output", "Catch"]),
+        "Parallel": (["Arguments"], ["Assign", "Output", "Catch"]),
+        "Map": (["Items", "MaxConcurrency"], ["ItemSelector", "Assign", "Output"]),
+        "Wait": (["Seconds"], ["Assign", "Output"]),
+        "Pass": (["Assign", "Output"], []),
+        "Choice": (["Choices", "Assign"], []),
+        "Fail": (["Error", "Cause"], []),
+    }
+    silent = {"Comment": "{% 1 %}", "Next": "{% 2 %}", "Branches": ["{% 3 %}"]}
+    for kind, (before, after) in evaluated.items():
+        for retry in [{}, {"Retry": []}]:
+            state = {
+                "Type": kind,
+                **silent,
+                **{key: [{"k": "{% $" + key + " %}"}] for key in [*before, *after]},
+                **retry,
+            }
+            given = copy.deepcopy(state)
+            again = "Retry" in retry and kind in {"Task", "Parallel", "Map"}
+            assert fields_of(state) == [
+                Field(f" ${key} ", key in before, again or key == "ItemSelector")
+                for key in [*before, *after]
+            ]
+            assert state == given
+
+
+# Codes, with how often they may read $x, at most.
+COUNTS: dict[str, float] = {
+    "$y": 0,
+    "'$x'": 0,
+    "$x + 1": 1,
+    "$c ? $x : 1": 1,
+    "[$x, $x]": 2,
+    "$map($r, function($i) { $x })": float("inf"),
+}
+
+
+def test_a_variable_is_read_at_most_once_by_all_the_codes_together():
+    for (one, first), (other, second) in itertools.product(COUNTS.items(), repeat=2):
+        reason = read_at_most_once([one, other], "x")
+        assert reason is (
+            None if first + second <= 1 else Reject.CHANGES_EVALUATION_COUNT
+        )
+    assert read_at_most_once([], "x") is None
+
+
+def test_a_value_that_changes_is_read_where_it_gives_what_it_gave():
+    """A random value: in one evaluation in all. The time: in one code, which
+    reads one time however often it does, right where it was read."""
+    reads = [
+        Read(code, near, again)
+        for code, near, again in itertools.product(COUNTS, [True, False], [False, True])
+    ]
+    for one, other in itertools.product(reads, repeat=2):
+        given = [one, other]
+        reading = [r for r in given if r.code not in {"$y", "'$x'"}]
+        again = any(r.repeated for r in reading)
+        for steady in [SAFE, FAILING, UNDEFINED]:
+            assert evaluated_as_before(steady, "x", given) is None
+        assert evaluated_as_before(UNKNOWN, "x", given) is Reject.DEPENDENCIES_UNKNOWN
+        once = not again and sum(COUNTS[r.code] for r in reading) <= 1
+        assert evaluated_as_before(RANDOM, "x", given) is (
+            None if once else Reject.CHANGES_EVALUATION_COUNT
+        )
+        found = evaluated_as_before(NOW, "x", given)
+        if again or len(reading) > 1:
+            assert found is Reject.CHANGES_EVALUATION_INSTANCE
+        elif all(r.same_interval for r in reading):
+            assert found is None
+        else:
+            assert found is Reject.CROSSES_EFFECT
+
+
+def test_a_kept_assignment_evaluates_its_value_once_more():
+    for (code, most), kept in itertools.product(COUNTS.items(), [set(), {"x"}, {"y"}]):
+        reads = most > 0
+        stays = "x" in kept
+        assert evaluated_once({"x": SAFE}, [code], kept) is None
+        found = evaluated_once({"x": RANDOM}, [code], kept)
+        assert found is (None if most + stays <= 1 else Reject.CHANGES_EVALUATION_COUNT)
+        found = evaluated_once({"x": NOW}, [code], kept)
+        assert found is (
+            Reject.CHANGES_EVALUATION_INSTANCE if reads and stays else None
+        )
+        # The reason is that of the first value that has one.
+        found = evaluated_once({"z": SAFE, "x": UNKNOWN}, [code], kept)
+        assert found is Reject.DEPENDENCIES_UNKNOWN
+
+
+def test_what_an_assign_writes_is_the_expression_to_read_in_its_place():
+    bindings = {"a": [1, {"k": "é"}], "b": 2}
+    scalars: list[object] = [0, -1, 1.5, "", "it's", "{x", None, True]
+    for one, other in itertools.product(scalars, repeat=2):
+        for value in [one, [one, other], {"a": one, "b": [other]}]:
+            found = assigned_value(value)
+            assert found is not None
+            assert evaluate(found.code, {}, {}) == value
+            assert (found.defined, found.total) == (True, True)
+    for code, names in {
+        "$a[0]": {"a"},
+        "$a": {"a"},
+        "$count($b)": {"count", "b"},
+    }.items():
+        for defined, total in itertools.product([True, False], repeat=2):
+            value = expression(code, frozenset({"z"}), defined=defined, total=total)
+            found = assigned_value(value)
+            assert found is not None
+            assert evaluate(found.code, bindings, {}) == evaluate(code, bindings, {})
+            assert (found.defined, found.total) == (defined, total)
+            assert found.variables == names
+            # The template of it says less, and one with others is no one
+            # expression.
+            assert assigned_value([value, 1]) is None
+            assert assigned_value({"a": {"b": value.template}}) is None
+
+
+def test_the_values_code_reads_are_those_of_the_names_it_reads():
+    assign: dict[str, object] = {"a": SAFE, "b": 1, "c": {"k": FAILING}}
+    given = copy.deepcopy(assign)
+    codes = {"$a": {"a"}, "$b": {"b"}, "$c": {"c"}, "'$a'": set(), "$z": set()}
+    for one, other in itertools.product(codes, repeat=2):
+        reads = codes[one] | codes[other]
+        found = resolve_reads(assign, [one, other], "here")
+        assert (found is None) == ("c" in reads)
+        assert found is None or found.keys() == reads
+    assert resolve_reads(assign, None, "here") is None
+    everything = resolve_reads({"a": SAFE, "b": 1}, None, "here")
+    assert everything is not None and everything.keys() == {"a", "b"}
+    assert assign == given
+
+
+# Codes that read $a, with whether a value that reads $x means there what it
+# means where $a is assigned.
+HOLDERS = {
+    "$a + 1": True,
+    "[$a, $y]": True,
+    "$map($r, function($i) { $a + $i })": True,
+    "function($x) { $a + $x }": False,
+    "($x := 2; $a)": False,
+    "($a := 2; $a)": False,
+    "'$a' & $a": False,
+    "'$x' & $a": True,
+    "$a +": False,
+}
+
+
+def test_a_value_reads_the_same_where_no_code_takes_its_names():
+    value = expression("$x + 1", frozenset({"x"}))
+    for (one, first), (other, second) in itertools.product(HOLDERS.items(), repeat=2):
+        holder = {
+            "Output": "{% " + one + " %}",
+            "Assign": {"b": ["{% " + other + " %}"]},
+        }
+        assert reads_as(holder, "a", value) == (first and second)
+        # A Comment is no code.
+        assert reads_as({"Comment": holder["Output"]}, "a", value)
+
+
+def test_a_value_that_reads_the_context_or_loses_a_name_is_captured():
+    value = expression("$x + 1", frozenset({"x"}))
+    context = expression("$exists($string()) ? 1 : 0")
+    for code, same in HOLDERS.items():
+        holder: dict[str, object] = {"Output": "{% " + code + " %}"}
+        assert captures(holder, {"a": value}) is (None if same else Reject.NAME_CAPTURE)
+        for values in [{"a": context}, {"a": value, "b": context}]:
+            assert captures(holder, values) is Reject.READS_CONTEXT
+        assert captures(holder, {}) is None
+
+
+def test_every_expression_in_a_state_is_found_but_none_in_its_comment():
+    codes = [" $a ", "$b", ""]
+    for one, other in itertools.product(codes, repeat=2):
+        first, second = "{%" + one + "%}", "{%" + other + "%}"
+        for state, found in [
+            ({"Output": first, "Comment": second}, [one]),
+            ({"Assign": {"x": [first, 1, {"k": second}]}}, [one, other]),
+            ([first, "text", None, "{% open", second], [one, other]),
+            ({"Output": expression(one)}, [f" {one} "]),
+        ]:
+            assert expressions_in(state) == found
 
 
 def test_a_refusal_is_noted_with_its_kind(caplog):
     caplog.set_level(logging.DEBUG, "sfnx.legality")
-    assert not refused(None, "here")
-    assert refused(Reject.STATE_NAME_READ, "here")
-    assert "here: STATE_NAME_READ (blanket)" in caplog.text
-
-
-def test_each_reason_is_a_proof_or_a_blanket():
-    assert {reason.kind for reason in Reject} == {PROOF, BLANKET}
-
-
-@pytest.mark.parametrize(
-    "codes, reason",
-    [
-        (["$a + 1", "$random()", "$now()"], None),
-        (["$a", "$eval('1')"], Reject.DEPENDENCIES_UNKNOWN),
-    ],
-)
-def test_what_reads_what_is_written_out(codes, reason):
-    assert dependencies_known(codes) is reason
-
-
-RANDOM = expression("$random()", defined=True, total=True)
-NOW = expression("$now()", defined=True, total=True)
-
-
-@pytest.mark.parametrize(
-    "value, codes, kept, reason",
-    [
-        # What does not change on evaluation goes anywhere.
-        (MAY_FAIL, ["[$x, $x]"], {"x"}, None),
-        # A random value read once where its assignment goes.
-        (RANDOM, ["$x + 1"], set(), None),
-        # Nothing reads it.
-        (RANDOM, ["$y"], {"x"}, None),
-        # The assignment that stays evaluates it once more.
-        (RANDOM, ["$x + 1"], {"x"}, Reject.CHANGES_EVALUATION_COUNT),
-        (RANDOM, ["$x", "$x"], set(), Reject.CHANGES_EVALUATION_COUNT),
-        (
-            RANDOM,
-            ["$map($r, function($i) { $x })"],
-            set(),
-            Reject.CHANGES_EVALUATION_COUNT,
-        ),
-        # The time read in one code, however often, where its assignment
-        # goes; the assignment that stays, or another code, reads it in
-        # another evaluation.
-        (NOW, ["[$x, $x]"], set(), None),
-        (NOW, ["$x"], {"x"}, Reject.CHANGES_EVALUATION_INSTANCE),
-        (NOW, ["$x", "$x"], set(), Reject.CHANGES_EVALUATION_INSTANCE),
-        (expression("$eval('1')"), ["$x"], set(), Reject.DEPENDENCIES_UNKNOWN),
-        # The syntax tree shows the functions code calls under any name.
-        (expression("$a + 1"), ["[$x, $x]"], {"x"}, None),
-        (
-            expression("($r := $random; $r())"),
-            ["$x"],
-            {"x"},
-            Reject.CHANGES_EVALUATION_COUNT,
-        ),
-    ],
-)
-def test_what_a_value_read_where_it_is_assigned_may_be_read_in(
-    value, codes, kept, reason
-):
-    assert evaluated_once({"x": value}, codes, kept) is reason
-
-
-@pytest.mark.parametrize(
-    "value, reads, reason",
-    [
-        # What does not change on evaluation goes anywhere.
-        (MAY_FAIL, [Read("[$x, $x]", False)], None),
-        # A random value read at most once.
-        (RANDOM, [Read("$x + 1", True)], None),
-        (RANDOM, [Read("$y", True)], None),
-        (
-            RANDOM,
-            [Read("$x", True), Read("$x", False)],
-            Reject.CHANGES_EVALUATION_COUNT,
-        ),
-        (RANDOM, [Read("[$x, $x]", True)], Reject.CHANGES_EVALUATION_COUNT),
-        (
-            RANDOM,
-            [Read("$map($r, function($i) { $x })", True)],
-            Reject.CHANGES_EVALUATION_COUNT,
-        ),
-        (RANDOM, [Read("$x", False)], None),
-        (RANDOM, [Read("$x", True, repeated=True)], Reject.CHANGES_EVALUATION_COUNT),
-        # The time read in one code, with no call or wait between it and the
-        # assignment, however often that one evaluation reads it.
-        (NOW, [Read("[$x, $x]", True)], None),
-        (
-            NOW,
-            [Read("$x", True), Read("$x", True)],
-            Reject.CHANGES_EVALUATION_INSTANCE,
-        ),
-        (NOW, [Read("$x", False)], Reject.CROSSES_EFFECT),
-        (expression("$eval('1')"), [Read("$x", True)], Reject.DEPENDENCIES_UNKNOWN),
-    ],
-)
-def test_what_a_value_that_changes_may_be_read_in(value, reads, reason):
-    assert evaluated_as_before(value, "x", reads) is reason
-
-
-def where(state: dict) -> list[Field]:
-    return [
-        Field(f.code.strip(), f.before_effect, f.repeated) for f in fields_of(state)
-    ]
-
-
-def test_where_a_state_evaluates_its_fields():
-    task = {
-        **TASK,
-        "Arguments": {"Payload": "{% $a %}"},
-        "Assign": {"b": "{% $b %}"},
-        "Catch": [{"ErrorEquals": ["States.ALL"], "Assign": {"c": "{% $c %}"}}],
-        "Next": "x",
-    }
-    assert where(task) == [
-        Field("$a", True),
-        Field("$b", False),
-        Field("$c", False),
-    ]
-    retried = {**task, "Retry": [{"ErrorEquals": ["Declined"]}]}
-    assert all(f.repeated for f in fields_of(retried))
-    choice = {"Type": "Choice", "Choices": [{"Condition": "{% $a %}", "Next": "x"}]}
-    assert where(choice) == [Field("$a", True)]
-    each = {"Type": "Map", "Items": "{% $a %}", "ItemSelector": {"v": "{% $b %}"}}
-    assert where(each) == [Field("$a", True), Field("$b", False, repeated=True)]
-
-
-DEFINED = expression("$a * 2", frozenset({"a"}), defined=True)
-
-
-@pytest.mark.parametrize(
-    "codes, reason",
-    [
-        (["$x + 1"], None),
-        (["$y", "[$x, 1]"], None),
-        (["$x", "$x"], Reject.CHANGES_EVALUATION_COUNT),
-        (["$map($r, function($i) { $x })"], Reject.CHANGES_EVALUATION_COUNT),
-    ],
-)
-def test_what_reads_a_variable_at_most_once(codes, reason):
-    assert read_at_most_once(codes, "x") is reason
+    assert not refused(None, "nowhere")
+    assert caplog.text == ""
+    for reason in Reject:
+        assert reason.kind in {PROOF, BLANKET}
+        assert refused(reason, "here")
+        assert f"here: {reason.name} ({reason.kind})" in caplog.text

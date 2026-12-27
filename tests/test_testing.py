@@ -1,87 +1,158 @@
-import re
-from itertools import combinations, product
-from pathlib import Path
+"""What each function of sfnx.testing gives, against Python's own reading of
+the same text and numbers, and against what Step Functions gave (measured)."""
 
+import base64
+import copy
+import hashlib
+import itertools
+import json
+import math
+import re
+import urllib.parse
+from collections.abc import Callable
+from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal
+from itertools import combinations
+
+import jsonata
 import pytest
+from jsonata.utils import Utils
 
 from sfnx import testing
-from tests import asl
 
 LAMBDA = "arn:aws:states:::lambda:invoke"
+NULL = Utils.NULL_VALUE
+FRAME = {"input": {"v": 1, "l": [1, "a"]}, "context": {}}
 
 
 def machine(state: dict) -> dict:
     return {"QueryLanguage": "JSONata", "StartAt": "s", "States": {"s": state}}
 
 
-def test_null_is_a_value_and_undefined_fails():
-    succeed = machine({"Type": "Succeed", "Output": "{% $states.input.v %}"})
-    assert asl.run(succeed, {"v": None}) is None
-    assert asl.run(machine({"Type": "Succeed", "Output": "{% [null] %}"}), {}) == [None]
-    with pytest.raises(asl.Failure) as failure:
-        asl.run(succeed, {})
-    assert failure.value.error == "States.QueryEvaluationError"
+def rejects(function: Callable[..., object], *args: object) -> str:
+    with pytest.raises(jsonata.JException) as raised:
+        function(*args)
+    return str(raised.value)
 
 
-# Step Functions fails a field whose value holds a function (TestState).
-@pytest.mark.parametrize(
-    "state",
-    [
-        {"Type": "Pass", "Assign": {"f": "{% function($v) { $v } %}"}, "End": True},
-        {"Type": "Pass", "Output": "{% function($v) { $v } %}", "End": True},
-        {"Type": "Pass", "Output": {"a": "{% $uppercase %}"}, "End": True},
-        {"Type": "Pass", "Output": "{% [function($v) { $v }] %}", "End": True},
-        {"Type": "Pass", "Output": "{% {'a': $uppercase} %}", "End": True},
-    ],
-)
-def test_a_function_is_not_a_value(state):
-    with pytest.raises(asl.Failure, match="unsupported result type") as failure:
-        asl.run(machine(state), {})
-    assert failure.value.error == "States.QueryEvaluationError"
+# JSON values, none a part of another by accident.
+SCALARS: list[object] = [None, True, False, 0, -1, 1.5, "", "a", "{% x", "x %}"]
+NESTED: list[object] = [
+    [],
+    {},
+    [[]],
+    [None, [1, {"k": [None]}]],
+    {"a": {"b": None, "c": [False]}, "": ""},
+]
 
 
-def test_values_of_every_json_type_pass():
-    output = "{% {'s': 'a', 'n': 1.5, 'b': true, 'z': null, 'l': [1, {'k': []}]} %}"
-    succeed = machine({"Type": "Succeed", "Output": output})
-    assert asl.run(succeed, {}) == {
-        "s": "a",
-        "n": 1.5,
-        "b": True,
-        "z": None,
-        "l": [1, {"k": []}],
-    }
+def test_json_is_told_from_what_holds_a_function():
+    for value, function in itertools.product([*SCALARS, *NESTED], [len, set(), b""]):
+        assert testing.is_json(value)
+        for holding in [function, [value, function], {"a": value, "b": [function]}]:
+            assert not testing.is_json(holding)
 
 
-@pytest.mark.parametrize(
-    "code, expected",
-    [
-        ("$decodeUrlComponent('a+b%2Bc%20d')", "a b+c d"),
-        ("$decodeUrlComponent('%E6%97%A5')", "日"),
-        ("$decodeUrlComponent('%E6')", "�"),
-        ("$base64decode('YWJ')", "ab"),
-        ("$base64decode('5pel5pysIGE=')", "日本 a"),
-        # $formatNumber rounds half to even on the decimal the number is
-        # written as, where jsonata-python rounds the double it holds.
-        ("$formatNumber(0.125, '0.00')", "0.12"),
-        ("$formatNumber(2.675, '0.00')", "2.68"),
-        ("$formatNumber(2.5, '0')", "2"),
-        ("$formatNumber(3.5, '0')", "4"),
-        ("$formatNumber(1234.5678, '#,##0.00')", "1,234.57"),
-        ("$formatNumber(1234.5, '#,##0')", "1,234"),
-        # The sign is written inside the zeros of the width.
-        ("$formatNumber(-12, '00000;-0000')", "-0012"),
-        ("$formatNumber(7, '00000;-0000')", "00007"),
-        ("$formatNumber(-123456, '00000;-0000')", "-123456"),
-        ("$formatNumber(-1.5, '00000;-0000')", "-0002"),
-        # A picture the compiler does not write is left to jsonata-python.
-        ("$formatNumber(-12, '00000')", "-00012"),
-    ],
-)
-def test_the_functions_read_as_step_functions_reads_them(code, expected):
-    assert (
-        asl.run(machine({"Type": "Succeed", "Output": "{% " + code + " %}"}), {})
-        == expected
-    )
+def test_a_boolean_is_no_number():
+    for value in [*SCALARS, *NESTED]:
+        assert testing.is_number(value) == (json.dumps(value)[0] in "-0123456789")
+
+
+def test_null_goes_in_as_a_value_and_everything_else_as_it_is():
+    for value in [*SCALARS, *NESTED]:
+        given = copy.deepcopy(value)
+        found = testing.nulls(value)
+        assert "None" not in repr(found)
+        assert Utils.convert_nulls(found) == value
+        assert value == given
+
+
+def test_an_expression_is_what_is_inside_the_signs():
+    for code in ["", " ", " $x ", "$x", "%", "{% a %}", "\n1\n"]:
+        assert testing.expression("{%" + code + "%}") == code
+        for around in ["a", " ", "{", "%"]:
+            assert testing.expression(around + "{%" + code + "%}") is None
+            assert testing.expression("{%" + code + "%}" + around) is None
+    for value in [*SCALARS, *NESTED]:
+        assert testing.expression(value) is None
+
+
+def test_evaluate_gives_json_as_python_reads_the_same_text():
+    """A literal of JSON is one of JSONata, and a variable holds any value."""
+    for value in [*SCALARS, *NESTED]:
+        assert testing.evaluate(json.dumps(value), {}, FRAME) == value
+        states = {"input": {"v": value}}
+        assert testing.evaluate("$states.input", {}, states) == {"v": value}
+        if value != []:
+            assert testing.evaluate("$v", {"v": value}, FRAME) == value
+
+
+# What Step Functions gives for the functions it adds and those that differ
+# from jsonata-python's, where JSONata itself says what they are given: the
+# context, an item of $map, or a partial application (measured).
+CONTEXT = {
+    "['1', '2'].$number()": [1, 2],
+    "$map(['1', '2'], $number)": [1, 2],
+    "($f := $number(?); $f('5'))": 5,
+    "$number('0x1F')": 31,
+    "$number(true)": 1,
+    "$toMillis('2026-01-01T00:00:00.123+09:00')": 1767193200123,
+    "['2026-01-01T00:00:00Z'].$toMillis()": 1767225600000,
+    "($f := $toMillis(?); $f('2026-01-01T00:00:00Z'))": 1767225600000,
+    "$map([1, 2], $string)": ["1", "2"],
+    "$filter([1, 0], $string)": [1, 0],
+    "$map(['a%20b'], $decodeUrlComponent)": "a b",
+    "$map(['YQ=='], $base64decode)": "a",
+    "($f := $string(?); $f(5))": "5",
+    "$string([$uppercase, 1])": '["",1]',
+    "$exists($string()) ? 1 : 0": 0,
+    "[{'foo': 1}, {'n': 'b'}][($exists($string()) ? 1 : 0)]": {"n": "b"},
+    "['ab', 'cd'][$substring(1, 1) = 'b']": "ab",
+    "[1767225600000].$fromMillis()": "2026-01-01T00:00:00.000Z",
+    "$range(1, 9, 9)": 1,
+    "[$range(1, 9, 9)]": [1],
+    "[$range(3, 0, 1)]": [],
+    "$exists($range(3, 0, 1))": False,
+    "$exists($parse($match('abc', /x/)[0].match))": False,
+}
+# What fails there, with a part of the cause.
+FAILING = {
+    "$nothing": "is undefined",
+    "$states.none": "is undefined",
+    "function($v) { $v }": "unsupported result type",
+    "[$uppercase]": "unsupported result type",
+    "{'a': $uppercase}": "unsupported result type",
+    "$number('a')": 'D3030: Unable to cast value to a number: "a"',
+    "$number('')": 'D3030: Unable to cast value to a number: ""',
+    "$number('0xzz')": 'D3030: Unable to cast value to a number: "0xzz"',
+    "['a'].$number()": 'D3030: Unable to cast value to a number: "a"',
+    "$number(null)": "does not match",
+    "$number({})": "does not match",
+    "$number(1, 2)": "does not match",
+    "$toMillis('invalid')": "D3110: The argument of the toMillis function",
+    "$toMillis('2026-13-45T00:00:00Z')": 'Given "2026-13-45T00:00:00Z"',
+    "['invalid'].$toMillis()": 'Given "invalid"',
+    "$toMillis(null)": 'Argument 1 of function "toMillis"',
+    "$toMillis(1)": "does not match",
+    "$map([0.125], $formatNumber)": 'Argument 2 of function "formatNumber"',
+    '1 < "a"': (
+        "The values 1 and a either side of operator < must be of the same data type"
+    ),
+    '$merge([{"a": 1}, [{"b": 2}]])': "must be an array of o",
+    "$base64decode('!!')": "",
+}
+
+
+def test_evaluate_calls_the_functions_as_step_functions_does():
+    for code, expected in CONTEXT.items():
+        assert testing.evaluate(code, {}, FRAME) == expected, code
+
+
+def test_what_evaluate_cannot_give_is_a_query_evaluation_error():
+    for code, cause in FAILING.items():
+        with pytest.raises(testing.Failure) as failure:
+            testing.evaluate(code, {}, FRAME)
+        assert failure.value.error == "States.QueryEvaluationError"
+        assert cause in str(failure.value.cause), code
 
 
 # What the built-in functions make of null, in Step Functions (measured), and
@@ -126,112 +197,379 @@ READ_WITH_NULL: dict[str, object] = {
 }
 
 
-@pytest.mark.parametrize(
-    "null", ["null", "$states.input.x", "($v := null; $v)", "$parse('null')"]
-)
-@pytest.mark.parametrize("code, expected", READ_WITH_NULL.items())
-def test_a_built_in_function_reads_null_as_step_functions_does(code, expected, null):
-    code = code.replace("NULL", null)
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    if expected is None:
-        with pytest.raises(asl.Failure) as failure:
-            asl.run(output, {"x": None})
-        assert failure.value.error == "States.QueryEvaluationError"
-    else:
-        assert asl.run(output, {"x": None}) == expected
-
-
-@pytest.mark.parametrize("function", ["$single", "$filter", "$reduce"])
-def test_null_is_the_one_item_given_back(function):
-    code = f"{function}(null, function($a, $b) {{ true }})"
-    assert testing.evaluate(code, {}, {}) is None
-
-
-def test_items_of_several_types_are_not_sorted_without_a_function():
-    items = {"1": 1, "2": 2, "'a'": "a", "'b'": "b", "true": True, "null": None}
-    for first, second in product(items, repeat=2):
-        given = [items[first], items[second]]
-        alike = {type(item) for item in given} in ({int}, {str})
-        code = f"$sort([{first}, {second}])"
-        if alike:
-            assert testing.evaluate(code, {}, {}) == sorted(given)
+def test_a_built_in_function_reads_null_as_step_functions_does():
+    nulls = ["null", "$states.input.x", "($v := null; $v)", "$parse('null')"]
+    states = {"input": {"x": None}}
+    for (code, expected), null in itertools.product(READ_WITH_NULL.items(), nulls):
+        code = code.replace("NULL", null)
+        if expected is None:
+            with pytest.raises(testing.Failure) as failure:
+                testing.evaluate(code, {}, states)
+            assert failure.value.error == "States.QueryEvaluationError", code
         else:
-            with pytest.raises(asl.Failure):
-                testing.evaluate(code, {}, {})
+            assert testing.evaluate(code, {}, states) == expected, code
+    # The one item, null, is what these give back.
+    for function, null in itertools.product(["$single", "$filter", "$reduce"], nulls):
+        code = f"{function}({null}, function($a, $b) {{ true }})"
+        assert testing.evaluate(code, {}, states) is None, code
 
 
-# $string as Step Functions writes JSON text (measured): a whole number in its
-# digits below 1e21, any other number rounded down to 15 significant digits,
-# and only the quote, the backslash and \b \f \n \r \t escaped.
-STRING_CASES = [
-    ("a", "a"),
-    (1.0, "1"),
-    (1.5e16, "15000000000000000"),
-    (1.5e21, "1.5e+21"),
-    (1.7976931348623157e308, "1.7976931348623157e+308"),
-    (0.1, "0.1"),
-    (0.6666666666666666, "0.666666666666666"),
-    (-0.6666666666666666, "-0.666666666666667"),
-    (1234567890123456.7, "1.23456789012345e+15"),
-    (123456789012345.5, "123456789012345"),
-    (100.0000000000001, "1e+2"),
-    (0.0000015, "0.0000015"),
-    (0.00000015, "1.5e-7"),
-    (9007199254740993, "9007199254740993"),
-    (True, "true"),
-    (None, "null"),
-    ([1.0, {"a": [0.1, None]}], '[1,{"a":[0.1,null]}]'),
-    (
-        ['\t\b\f\r\n"\\', "\x01\x7f\u2028/é😀"],
-        '["\\t\\b\\f\\r\\n\\"\\\\","\x01\x7f\u2028/é😀"]',
-    ),
-    ({'k"\x01': 1}, '{"k\\"\x01":1}'),
-]
+def test_the_first_null_a_function_fails_on_is_named_and_the_rest_is_kept():
+    names = [*testing.NO_NULL, *testing.NULL_AS_ITEM]
+    for name, size in itertools.product(names, range(4)):
+        for given in itertools.product([NULL, None, 0, [NULL]], repeat=size):
+            args = list(given)
+            try:
+                read = testing.with_nulls_read(name, args)
+            except jsonata.JException as exc:
+                # What comes before the null it names is no reason to fail.
+                named = re.search(r"Argument (\d) of function", str(exc))
+                assert named is not None
+                position = int(named.group(1))
+                assert given[position - 1] is NULL
+                testing.with_nulls_read(name, args[: position - 1])
+                continue
+            assert args == list(given)
+            for before, after in zip(given, read, strict=True):
+                assert after is before or (before is NULL and after == [NULL])
 
 
-@pytest.mark.parametrize("value, expected", STRING_CASES)
-def test_string_writes_what_step_functions_writes(value, expected):
-    output = machine({"Type": "Succeed", "Output": "{% $string($states.input.v) %}"})
-    assert asl.run(output, {"v": value}) == expected
+def test_items_are_sorted_without_a_function_where_all_are_strings_or_numbers():
+    pool = [1, 2.5, 0, "a", "", True, NULL, [1], {"a": 1}]
+    kinds = {int: "number", float: "number", str: "string"}
+    for size in range(4):
+        for items in itertools.product(pool, repeat=size):
+            sortable = testing.sortable(list(items))
+            alike = {kinds.get(type(item), "other") for item in items}
+            assert sortable == (size < 2 or alike in ({"number"}, {"string"}))
+            if sortable and size > 1:
+                code = "$sort($states.input)"
+                given = testing.evaluate(code, {}, {"input": list(items)})
+                assert given == sorted(items)
+            elif size > 1:
+                with pytest.raises(testing.Failure):
+                    testing.evaluate(
+                        "$sort($v)", {"v": Utils.convert_nulls(list(items))}, FRAME
+                    )
+    for alone in [1, "a", NULL, {}]:
+        assert testing.sortable(alone)
 
 
-@pytest.mark.parametrize(
-    "code, expected",
-    [
-        ("$string([0.1 + 0.2])", "[0.3]"),
-        ("$string({'a': [], 'b': {}}, true)", '{\n  "a": [],\n  "b": {}\n}'),
-        (
-            "$string({'c': [1, {'d': 0.5}]}, true)",
-            '{\n  "c": [\n    1,\n    {\n      "d": 0.5\n    }\n  ]\n}',
-        ),
-        ("$string('a', true)", "a"),
-        ("$string(function($v) { $v })", ""),
-        ("$string([$uppercase, 1])", '["",1]'),
-        ("$exists($string($nothing))", False),
-    ],
-)
-def test_string_reads_its_arguments_as_step_functions_does(code, expected):
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    assert asl.run(output, {}) == expected
+def test_a_template_is_evaluated_wherever_an_expression_is_in_it():
+    for value, depth in itertools.product([*SCALARS, *NESTED], range(3)):
+        template: object = "{% $states.input.v %}"
+        expected: object = value
+        for _ in range(depth):
+            template = {"a": [template, "{%"], "b": 1}
+            expected = {"a": [expected, "{%"], "b": 1}
+        given = copy.deepcopy(template)
+        states = {"input": {"v": value}}
+        if value != []:
+            assert testing.value(template, {}, states) == expected
+        assert testing.value(value, {}, states) == value
+        assert template == given
 
 
-@pytest.mark.parametrize("code", ["$decodeUrlComponent('%zz')", "$base64decode('!!')"])
-def test_a_malformed_text_fails(code):
-    with pytest.raises(asl.Failure) as failure:
-        asl.run(machine({"Type": "Succeed", "Output": "{% " + code + " %}"}), {})
-    assert failure.value.error == "States.QueryEvaluationError"
+# Arguments no function here takes: each fails the signature, naming the
+# place of the argument. None is undefined.
+WRONG = [NULL, True, [1], {"a": 1}]
 
 
-def test_assign_and_output_read_the_variables_from_before_the_state():
-    task = {
-        "Type": "Task",
-        "Resource": LAMBDA,
-        "Assign": {"x": 1},
-        "Output": "{% $x %}",
-        "End": True,
+def test_parse_reads_text_as_python_reads_json():
+    for value, indent in itertools.product([*SCALARS, *NESTED], [None, 2]):
+        found = testing.parse(json.dumps(value, indent=indent))
+        assert Utils.convert_nulls(found) == value
+    assert testing.parse() is None
+    assert testing.parse(None) is None
+    for text in ["", "{", "a", "[1,]", "1 2"]:
+        rejects(testing.parse, text)
+    for wrong in [*WRONG, 123]:
+        assert 'Argument 1 of function "parse"' in rejects(testing.parse, wrong)
+        assert 'Argument 2 of function "parse"' in rejects(testing.parse, "1", wrong)
+
+
+TEXTS = ["", "a", "a+b c", "日本 a", "é%2B", "%", "/?&=#", "\n\x00", "😀", "Y" * 7]
+
+
+def test_an_encoded_component_decodes_to_its_text():
+    decode = testing.decode_url_component
+    for text in TEXTS:
+        assert decode(urllib.parse.quote(text, safe="")) == text
+        assert decode(urllib.parse.quote_plus(text)) == text
+    # Half of a UTF-8 sequence (measured).
+    assert decode("%E6") == "\ufffd"
+    for text, broken in itertools.product(["", "a", "%20"], ["%", "%z", "%zz", "%2"]):
+        assert "Malformed URL" in rejects(decode, text + broken)
+    assert decode() is decode(None) is None
+    for wrong in [*WRONG, 1]:
+        assert "Argument 1 of" in rejects(decode, wrong)
+        assert "Argument 2 of" in rejects(decode, "a", wrong)
+
+
+def test_encoded_bytes_decode_to_their_text_with_and_without_padding():
+    decode = testing.base64_decode
+    for text in TEXTS:
+        encoded = base64.b64encode(text.encode()).decode()
+        assert decode(encoded) == text
+        assert decode(encoded.rstrip("=")) == text
+        for bad in ["!", " ", "-", "_"]:
+            rejects(decode, encoded[:1] + bad + encoded[1:])
+    # Bytes that are no UTF-8, and a length no bytes encode to.
+    rejects(decode, base64.b64encode(b"\xff").decode())
+    rejects(decode, "YWJjZ")
+    assert decode() is decode(None) is None
+    for wrong in [*WRONG, 123]:
+        assert "Argument 1 of" in rejects(decode, wrong)
+        assert "Argument 2 of" in rejects(decode, "a", wrong)
+
+
+def test_a_digest_is_that_of_the_text_in_utf_8():
+    algorithms = {
+        "MD5": hashlib.md5,
+        "SHA-1": hashlib.sha1,
+        "SHA-256": hashlib.sha256,
+        "SHA-384": hashlib.sha384,
+        "SHA-512": hashlib.sha512,
     }
-    with pytest.raises(asl.Failure, match="undefined"):
-        asl.run(machine(task), {}, {"s": lambda arguments: 0})
+    for text, (name, algorithm) in itertools.product(TEXTS, algorithms.items()):
+        assert testing.digest(text, name) == algorithm(text.encode()).hexdigest()
+        for other in [name.lower(), name.replace("-", "_"), name + " ", ""]:
+            if other not in algorithms:
+                message = rejects(testing.digest, text, other)
+                assert f"Hash algorithm '{other}' must be one of" in message
+        assert testing.digest(None, name) is None
+        assert testing.digest(text) is None
+        for wrong in [*WRONG, 123]:
+            assert "Argument 1 of" in rejects(testing.digest, wrong, name)
+            assert "Argument 3 of" in rejects(testing.digest, text, name, wrong)
+        assert "algorithm 'null'" in rejects(testing.digest, text, None)
+    assert "Argument 1 of" in rejects(testing.digest)
+
+
+def test_batches_are_the_items_in_order_all_full_but_the_last():
+    for length, size in itertools.product(range(7), [1, 1.9, 2, 2.6, 3, 5, 9]):
+        items = [{"n": n} for n in range(length)]
+        given = copy.deepcopy(items)
+        batches = testing.partition(items, size)
+        assert items == given
+        if not items:
+            assert batches is None
+            continue
+        assert batches is not None
+        assert [item for batch in batches for item in batch] == items
+        assert all(len(batch) == math.floor(size) for batch in batches[:-1])
+        assert 0 < len(batches[-1]) <= size
+    for items in [[], [1, 2, 3]]:
+        assert testing.partition(items) == testing.partition(items, None) == [items]
+        assert testing.partition(items, 0) is testing.partition(items, 0.5) is None
+        assert "zero or greater" in rejects(testing.partition, items, -1)
+        for wrong in [*WRONG, "2"]:
+            assert "Argument 2 of" in rejects(testing.partition, items, wrong)
+            assert "Argument 3 of" in rejects(testing.partition, items, 2, wrong)
+    assert testing.partition() is testing.partition(None, 2) is None
+    for wrong in [NULL, True, "a", {}, 1]:
+        assert 'Argument 1 of function "partition"' in rejects(
+            testing.partition, wrong, 2
+        )
+
+
+def test_a_range_is_the_whole_numbers_from_first_to_last_by_step():
+    """Python's range, with the last included and each bound cut to a whole
+    number, as one value where it is one and undefined where there is none."""
+    bounds = [-3, -1.5, 0, 1.4, 2.5, 5.6]
+    for first, last, step in itertools.product(bounds, bounds, [-2, -1, 1, 2.2, 9]):
+        start, stop, by = int(first), int(last), int(step)
+        numbers = list(range(start, stop + (1 if by > 0 else -1), by))
+        found = testing.range_numbers(first, last, step)
+        if len(numbers) > 1:
+            assert found == numbers
+        else:
+            assert found == (numbers[0] if numbers else None)
+        assert testing.range_numbers(first, last, 0.49) is None
+        for place in range(3):
+            args: list[object] = [first, last, step]
+            args[place] = None
+            assert testing.range_numbers(*args) is None
+            for wrong in [*WRONG, "a"]:
+                args[place] = wrong
+                message = rejects(testing.range_numbers, *args)
+                assert f'Argument {place + 1} of function "range"' in message
+        assert "Argument 4 of" in rejects(testing.range_numbers, first, last, step, 1)
+    for few in [(), (1,), (1, 5)]:
+        assert testing.range_numbers(*few) is None
+
+
+NUMBERS = [0, 1, 2.5, 3.5, 0.125, 2.675, 7, 12, 999.995, 1234.5, 1234.5678, 123456]
+NUMBERS += [1e21, 1e-9, 1.7976931348623157e308, 5e-324, 0.5, 0.05]
+
+
+def test_a_formatted_number_is_the_decimal_rounded_half_to_even():
+    """Read back without its commas, the text is the number as written,
+    rounded; the picture says how many digits follow the point."""
+    exact = Context(prec=400)
+    for number, sign, places, grouped in itertools.product(
+        NUMBERS, [1, -1], range(4), [False, True]
+    ):
+        value = sign * number
+        point = "." + "0" * places if places else ""
+        text = testing.format_number(value, ("#,##0" if grouped else "0") + point)
+        assert text is not None
+        whole, _, decimals = text.lstrip("-").partition(".")
+        assert len(decimals) == places
+        assert re.fullmatch(r"\d{1,3}(,\d{3})*" if grouped else r"\d+", whole)
+        assert whole == "0" or whole[0] != "0"
+        rounded = Decimal(repr(value)).quantize(
+            Decimal(1).scaleb(-places), ROUND_HALF_EVEN, exact
+        )
+        assert Decimal(text.replace(",", "")) == rounded
+
+
+def test_a_filled_number_has_its_sign_inside_the_width():
+    for value, sign, width in itertools.product(NUMBERS[:12], [1, -1], range(2, 9)):
+        number = sign * value
+        picture = "0" * width + ";-" + "0" * (width - 1)
+        text = testing.format_number(number, picture)
+        assert text is not None
+        assert int(text) == round(Decimal(repr(number)))
+        assert re.fullmatch(r"-?\d+", text)
+        assert len(text) == max(width, len(str(int(text))))
+
+
+def test_what_is_no_number_or_picture_is_undefined_or_refused():
+    format_number = testing.format_number
+    # A picture the compiler does not write is left to jsonata-python.
+    assert format_number(-12, "00000") == "-00012"
+    assert format_number() is format_number(None, "0") is None
+    for wrong in [*WRONG, "a"]:
+        assert "Argument 1 of" in rejects(format_number, wrong, "0")
+        assert "Argument 4 of" in rejects(format_number, 1, "0", None, wrong)
+    for wrong in [*WRONG, 2, None]:
+        assert "Argument 2 of" in rejects(format_number, 1, wrong)
+    for wrong in [NULL, True, "x"]:
+        assert "Argument 3 of" in rejects(format_number, 1, "0", wrong)
+
+
+def test_a_number_is_written_as_step_functions_writes_it():
+    """Read back, it is the number to 15 significant digits rounded down, or
+    exactly where it is whole."""
+    for number, sign, power in itertools.product(
+        [1.0, 0.1, 2 / 3, 1234567890123456.7, 100.0000000000001, 1.5, 9007199254740993],
+        [1, -1],
+        [-30, -8, -7, -6, -1, 0, 5, 20, 21, 200],
+    ):
+        value = sign * number * 10.0**power if power else sign * number
+        text = testing.number_text(value)
+        assert re.fullmatch(r"-?\d(\d*|(\d*\.\d*[1-9]))(e[+-]\d+)?", text), text
+        if value == int(value):
+            assert float(text) == float(value)
+            assert ("e" in text) == (abs(value) >= 1e21)
+        else:
+            down = Context(prec=15, rounding=ROUND_FLOOR)
+            assert Decimal(text) == down.create_decimal(repr(value))
+
+
+# Measured: what the text of a number is where the rules are easy to misread.
+WRITTEN_NUMBERS = {
+    1.0: "1",
+    1.5e16: "15000000000000000",
+    1.5e21: "1.5e+21",
+    1.7976931348623157e308: "1.7976931348623157e+308",
+    0.6666666666666666: "0.666666666666666",
+    -0.6666666666666666: "-0.666666666666667",
+    1234567890123456.7: "1.23456789012345e+15",
+    123456789012345.5: "123456789012345",
+    100.0000000000001: "1e+2",
+    0.0000015: "0.0000015",
+    0.00000015: "1.5e-7",
+    0.1 + 0.2: "0.3",
+}
+# Measured: the quote, the backslash and these are escaped, and nothing else.
+ESCAPED = ['"', "\\", "\b", "\f", "\n", "\r", "\t"]
+AS_IT_IS = ["\x01", "\x7f", "\u2028", "/", "é", "😀", "'", "<"]
+
+
+def test_a_number_is_written_as_measured():
+    assert {n: testing.number_text(n) for n in WRITTEN_NUMBERS} == WRITTEN_NUMBERS
+
+
+def test_json_text_reads_back_as_the_value_whatever_the_depth():
+    values = [*SCALARS, *NESTED, *ESCAPED, *AS_IT_IS, {'k"\x01': [ESCAPED, AS_IT_IS]}]
+    for value, depth in itertools.product(values, [None, 0, 1, 3]):
+        text = testing.json_text(testing.nulls(value), depth)
+        assert json.loads(text, strict=False) == value
+        if depth is None:
+            assert text == json.dumps(
+                value, ensure_ascii=False, separators=(",", ":")
+            ) or any(c in text for c in AS_IT_IS)
+        elif isinstance(value, (list, dict)):
+            lines = text.split("\n")
+            shown = json.dumps(value, ensure_ascii=False, indent=2).split("\n")
+            indent = "  " * depth
+            assert lines[1:] == [indent + line for line in shown[1:]] or "\x01" in text
+    for character in ESCAPED:
+        assert testing.json_text(character, None) == json.dumps(character)
+    for character in AS_IT_IS:
+        assert testing.json_text(character, None) == f'"{character}"'
+
+
+def test_string_is_the_text_itself_or_the_json_of_anything_else():
+    for text, prettify in itertools.product(TEXTS, [None, True, False]):
+        assert testing.string(text, prettify) == text
+    for plain in [0, True, 1.5, None, [], {"a": [None]}]:
+        value = testing.nulls(plain)
+        compact = testing.string(value)
+        assert compact == testing.string(value, None) == testing.string(value, False)
+        assert compact is not None
+        assert json.loads(compact) == plain
+        assert " " not in compact
+        pretty = testing.string(value, True)
+        assert pretty is not None
+        assert json.loads(pretty) == json.loads(compact)
+        assert ("\n" in pretty) == (plain == {"a": [None]})
+    assert testing.string() is testing.string(None) is None
+    for wrong in [NULL, 1, "true", []]:
+        assert "Argument 2 of" in rejects(testing.string, 1, wrong)
+        assert "Argument 3 of" in rejects(testing.string, 1, True, wrong)
+
+
+def test_a_timezone_is_a_sign_and_four_digits():
+    for sign, digits in itertools.product(["+", "-"], ["0000", "0900", "1130"]):
+        assert testing.timezone_of(sign + digits) == sign + digits
+    for other in ["utc", "UTC", "Z", "+09:00", "0900", "+900", "+09000", "", *WRONG]:
+        assert testing.timezone_of(other) is None
+
+
+def test_millis_are_the_time_they_count_in_the_timezone_given():
+    from_millis = testing.from_millis
+    day = 86_400_000
+    for days, hours, zone in itertools.product([0, 1, 20_454], range(0, 24, 5), "+-"):
+        millis = days * day + hours * 3_600_000
+        iso = from_millis(millis)
+        assert iso is not None
+        assert iso.endswith(f"T{hours:02}:00:00.000Z")
+        moved = (hours + (9 if zone == "+" else -9)) % 24
+        assert from_millis(millis, "[H01]:[m01]", f"{zone}0900") == f"{moved:02}:00"
+        for unread in ["utc", None, NULL, "09:00"]:
+            assert from_millis(millis, "[H01]", unread) == f"{hours:02}"
+    assert from_millis(1767225600000) == "2026-01-01T00:00:00.000Z"
+    for other in [*WRONG, None, "a"]:
+        assert from_millis(other) is None
+    assert from_millis() is None
+    for wrong in [*WRONG, 1]:
+        assert "Argument 2 of" in rejects(from_millis, 0, wrong)
+        assert "Argument 4 of" in rejects(from_millis, 0, "[H]", "+0900", wrong)
+
+
+def test_a_seed_gives_one_number_from_0_to_1():
+    seeds = [0, 77, -1, 1.5, 1e300, 5e-324]
+    numbers = [testing.random_number(seed) for seed in seeds]
+    assert [testing.random_number(seed) for seed in seeds] == numbers
+    assert len(set(numbers)) == len(seeds)
+    assert all(0 <= number < 1 for number in numbers)
+    assert testing.random_number(77.0) == testing.random_number(77)
+    for wrong in [*WRONG, "seed"]:
+        assert "Argument 1 of" in rejects(testing.random_number, wrong)
+        assert "Argument 2 of" in rejects(testing.random_number, 77, wrong)
 
 
 # Names an ErrorEquals may list. A name is compared as it is written, so
@@ -272,662 +610,251 @@ def test_an_error_is_caught_by_its_name_or_a_wildcard_that_covers_it():
             assert errors == list(picked)
 
 
-def flaky(*outcomes: object):
-    """A task that answers with each outcome in turn, raising the failures, and
-    records the arguments it was given."""
-    calls: list[object] = []
-
-    def task(arguments):
-        calls.append(arguments)
-        outcome = outcomes[len(calls) - 1]
-        if isinstance(outcome, asl.Failure):
-            raise outcome
-        return outcome
-
-    return task, calls
-
-
-def retrying(retry: list, **fields) -> dict:
-    return machine(
-        {"Type": "Task", "Resource": LAMBDA, "Retry": retry, "End": True, **fields}
-    )
-
-
-def test_retry_calls_the_task_again_up_to_max_attempts():
-    boom = asl.Failure("Boom")
-    task, calls = flaky(boom, boom, boom, "ok")
-    assert asl.run(retrying([{"ErrorEquals": ["Boom"]}]), {}, {"s": task}) == "ok"
-    assert len(calls) == 4
-    task, calls = flaky(boom, boom, "ok")
-    with pytest.raises(asl.Failure, match="Boom"):
-        asl.run(
-            retrying([{"ErrorEquals": ["Boom"], "MaxAttempts": 1}]), {}, {"s": task}
-        )
-    assert len(calls) == 2
-    task, calls = flaky(asl.Failure("Other"), "ok")
-    with pytest.raises(asl.Failure, match="Other"):
-        asl.run(retrying([{"ErrorEquals": ["Boom"]}]), {}, {"s": task})
+# Each was a distributed Map run in Step Functions: failed items, all of them,
+# the count and the percentage tolerated, and whether the Map failed.
+EXCEEDED = [
+    (1, 3, 0, 0, True),
+    (1, 3, 1, 100, False),
+    (3, 3, 1, 100, True),
+    (3, 3, 3, 100, False),
+    (1, 3, 0, 100, False),
+    (1, 3, 100_000, 34, False),
+    (1, 3, 100_000, 33, True),
+    (1, 4, 100_000, 25, False),
+    (1, 4, 100_000, 24, True),
+    (1, 3, 0, 50, False),
+    (3, 3, 0, 50, True),
+    (1, 3, 5, 0, False),
+    (3, 3, 5, 0, False),
+    (2, 3, 1, 90, True),
+    (2, 3, 5, 50, True),
+    (2, 5, 1, 100, True),
+    (2, 5, 2, 100, False),
+    (2, 5, 100_000, 34, True),
+    (2, 5, 100_000, 39, True),
+    (2, 5, 100_000, 40, False),
+]
 
 
-def test_only_the_first_matching_retrier_counts_a_failure():
-    retry = [
-        {"ErrorEquals": ["A", "B"], "MaxAttempts": 2},
-        {"ErrorEquals": ["C"]},
-        {"ErrorEquals": ["States.ALL"], "MaxAttempts": 5},
-    ]
-    a, b, c = asl.Failure("A"), asl.Failure("B"), asl.Failure("C")
-    task, calls = flaky(a, b, c, b, "ok")
-    with pytest.raises(asl.Failure, match="B"):
-        asl.run(retrying(retry), {}, {"s": task})
-    assert len(calls) == 4
-    task, calls = flaky(a, "ok")
-    with pytest.raises(asl.Failure, match="A"):
-        asl.run(
-            retrying([{"ErrorEquals": ["A"], "MaxAttempts": 0}, *retry]),
-            {},
-            {"s": task},
-        )
-
-
-def test_a_failure_in_arguments_or_output_is_retried():
-    retry = [{"ErrorEquals": ["States.ALL"], "MaxAttempts": 1}]
-    task, calls = flaky({"n": "x"}, {"n": 1})
-    output = retrying(retry, Output="{% $states.result.n + 1 %}")
-    assert asl.run(output, {}, {"s": task}) == 2
-    assert len(calls) == 2
-    # The first attempt reads a field the input does not have.
-    arguments = retrying(
-        retry,
-        Arguments="{% $states.context.State.RetryCount = 0 ? $states.input.none : 1 %}",
-    )
-    task, calls = flaky("ok")
-    assert asl.run(arguments, {}, {"s": task}) == "ok"
-    assert calls == [1]
-
-
-def test_a_catch_reads_the_retries_made():
-    retry = [{"ErrorEquals": ["States.ALL"], "MaxAttempts": 1}]
-    caught = machine(
-        {
-            "Type": "Task",
-            "Resource": LAMBDA,
-            "Arguments": "{% $states.context.State.RetryCount %}",
-            "Retry": retry,
-            "Catch": [
-                {
-                    "ErrorEquals": ["States.ALL"],
-                    "Assign": {"retries": "{% $states.context.State.RetryCount %}"},
-                    "Next": "caught",
-                }
-            ],
-            "Next": "caught",
-        }
-    )
-    caught["States"]["caught"] = {
-        "Type": "Succeed",
-        "Output": "{% [$states.input, $retries] %}",
-    }
-    boom = asl.Failure("Boom", "c")
-    task, calls = flaky(boom, boom)
-    assert asl.run(caught, {}, {"s": task}) == [{"Error": "Boom", "Cause": "c"}, 1]
-    assert calls == [0, 1]
-
-
-def test_retry_runs_a_parallel_again():
-    branch = {
-        "StartAt": "t",
-        "States": {"t": {"Type": "Task", "Resource": LAMBDA, "End": True}},
-    }
-    parallel = machine(
-        {
-            "Type": "Parallel",
-            "Branches": [branch],
-            "Retry": [{"ErrorEquals": ["Boom"]}],
-            "End": True,
-        }
-    )
-    task, calls = flaky(asl.Failure("Boom"), "ok")
-    assert asl.run(parallel, {}, {"t": task}) == ["ok"]
-    assert len(calls) == 2
-
-
-def test_the_context_object():
-    read = asl.run(
-        machine({"Type": "Succeed", "Output": "{% $states.context %}"}), {"a": 1}
-    )
-    assert isinstance(read, dict)
-    assert {k: sorted(v) for k, v in read.items()} == {
-        "Execution": ["Id", "Input", "Name", "RedriveCount", "RoleArn", "StartTime"],
-        "State": ["EnteredTime", "Name"],
-        "StateMachine": ["Id", "Name"],
-    }
-    assert read["Execution"]["Input"] == {"a": 1}
-    assert read["State"]["Name"] == "s"
-    for path in ["Execution.RedriveTime", "Task.Token"]:
-        succeed = {"Type": "Succeed", "Output": f"{{% $states.context.{path} %}}"}
-        with pytest.raises(asl.Failure, match="undefined"):
-            asl.run(machine(succeed), {})
-    # A callback Task and a .sync one have a token; a request-response one
-    # has none (measured).
-    for resource, token in [
-        ("sqs:sendMessage.waitForTaskToken", True),
-        ("states:startExecution.sync", True),
-        ("states:startExecution.sync:2", True),
-        ("states:startExecution", False),
-    ]:
-        task = {
-            "Type": "Task",
-            "Resource": f"arn:aws:states:::{resource}",
-            "Arguments": "{% $exists($states.context.Task.Token) %}",
-            "End": True,
-        }
-        assert asl.run(machine(task), {}, {"s": lambda read: read}) is token
-
-
-def test_the_public_names_docs_testing_lists():
-    assert sorted(testing.__all__) == sorted(
-        [
-            "run",
-            "Call",
-            "Execution",
-            "Wait",
-            "Failure",
-            "Unsupported",
-            "InvalidDefinition",
-            "Tasks",
+def test_failures_exceed_what_a_map_tolerates():
+    """More failures, fewer items or a lower threshold never save a Map."""
+    for *given, fails in EXCEEDED:
+        assert testing.exceeds(*given) is fails
+    totals, limits = range(1, 6), [0, 1, 2, 5, 40, 50, 100]
+    for total, count, percentage in itertools.product(totals, limits, limits):
+        found = [
+            testing.exceeds(failed, total, count, percentage)
+            for failed in range(total + 1)
         ]
-    )
+        assert found[0] is False
+        assert found == sorted(found)
+        first = found.index(True) if True in found else total + 1
+        if not count and not percentage:
+            assert first == 1
+        if count:
+            assert first <= count + 1
+        if percentage:
+            assert first * 100 > percentage * total or first == total + 1 or count
+            assert (total + 1) * 100 > percentage * total
 
 
-def test_the_placeholder_values_docs_testing_lists():
-    task = {
-        "Type": "Task",
-        "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
-        "Arguments": "{% $states.context %}",
-        "End": True,
-    }
-    execution = testing.run(machine(task), {"a": 1}, lambda call: call.arguments)
-    assert execution.output == {
-        "Execution": {
-            "Id": "arn:aws:states:us-east-1:123456789012:execution:machine:execution",
-            "Input": {"a": 1},
-            "Name": "execution",
-            "RoleArn": "arn:aws:iam::123456789012:role/machine",
-            "StartTime": "2026-01-01T00:00:00.000Z",
-            "RedriveCount": 0,
-        },
-        "StateMachine": {
-            "Id": "arn:aws:states:us-east-1:123456789012:stateMachine:machine",
-            "Name": "machine",
-        },
-        "State": {
-            "EnteredTime": "2026-01-01T00:00:00.000Z",
-            "Name": "s",
-            "RetryCount": 0,
-        },
-        "Task": {"Token": "token"},
-    }
+# What a Wait reads, measured with TestState: the parts of a timestamp, each
+# with what may be written there.
+DATES = {"2016-12-05": True, "2016-02-29": True, "2016-02-30": False, "16-12-05": False}
+DATES |= {"2016-13-05": False, "20161205": False}
+SEPARATORS = {"T": True, "t": True, " ": False, "": False}
+CLOCKS = {"21:29:29": True, "21:29": True, "00:00:00.123456789": True, "21": False}
+CLOCKS |= {"25:29:29": False, "21:60:29": False, "21:29:29.": False}
+CLOCKS |= {"21:29:29.1234567890": False}
+OFFSETS = {"Z": True, "z": True, "+09:00": True, "-11:30": True, "": False}
+OFFSETS |= {"+0900": False, "+09": False, " Z": False, "Z\n": False}
 
 
-def test_start_time_is_when_the_execution_starts_and_every_state_is_entered():
-    times = (
-        "{% [$states.context.Execution.StartTime, $states.context.State.EnteredTime] %}"
-    )
-    branch = {
-        "StartAt": "b",
-        "States": {"b": {"Type": "Pass", "Output": times, "End": True}},
-    }
-    definition = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "first",
-        "States": {
-            "first": {"Type": "Pass", "Assign": {"first": times}, "Next": "wait"},
-            "wait": {"Type": "Wait", "Seconds": 10, "Next": "both"},
-            "both": {
-                "Type": "Parallel",
-                "Branches": [branch],
-                "Output": "{% {'first': $first, 'branch': $states.result, 'now': $now()} %}",
-                "End": True,
+def test_a_date_time_needs_a_day_and_a_time_that_exist_and_an_offset():
+    for parts in itertools.product(
+        DATES.items(), SEPARATORS.items(), CLOCKS.items(), OFFSETS.items()
+    ):
+        text = "".join(part for part, _ in parts)
+        assert testing.offset_date_time(text) == all(good for _, good in parts), text
+
+
+def test_a_wait_reads_whole_seconds_or_a_date_time_and_fails_on_the_rest():
+    seconds: list[object] = [0, 0.0, 3, 100_000_000]
+    refused: list[object] = [*NESTED, None, True, "", "3", -1, 1.5]
+    timestamp = "2016-12-05T21:29:29Z"
+    read = "{% $states.input.v %}"
+
+    def waited(field: str, value: object, written: object) -> object:
+        try:
+            return testing.waited({field: written}, {}, {"input": {"v": value}})
+        except testing.Failure as failure:
+            return failure.error
+
+    for value in seconds:
+        for written in [value, read]:
+            assert waited("Seconds", value, written) == (value, None)
+    assert waited("Timestamp", timestamp, read) == (None, timestamp)
+    error = "States.QueryEvaluationError"
+    for value in refused:
+        assert waited("Seconds", value, value) == error
+        assert waited("Timestamp", value, value) == error
+    assert waited("Seconds", timestamp, read) == error
+    assert waited("Timestamp", 1480973369, read) == error
+
+
+def test_a_condition_is_a_boolean_or_a_failure():
+    for value in [*SCALARS, *NESTED]:
+        for written in [value, "{% $v %}"]:
+            rule = {"Condition": written}
+            if value is True or value is False:
+                assert testing.condition(rule, {"v": value}, FRAME) is value
+            else:
+                with pytest.raises(testing.Failure) as failure:
+                    testing.condition(rule, {"v": value}, FRAME)
+                assert failure.value.error == "States.QueryEvaluationError"
+
+
+def test_assign_and_output_read_the_variables_from_before():
+    variables = {"x": 1, "y": 2}
+    codes = ["{% $x %}", "{% $y %}", "{% $x + $y %}", 5]
+    values = [1, 2, 3, 5]
+    given = dict(variables)
+    for (first, one), (second, two), (output, three) in itertools.product(
+        list(zip(codes, values, strict=False)), repeat=3
+    ):
+        fields = {"Assign": {"x": first, "y": second}, "Output": output}
+        for keys in itertools.chain.from_iterable(
+            combinations(fields, size) for size in range(3)
+        ):
+            assigned, found = testing.settled(
+                {key: fields[key] for key in keys}, variables, FRAME, "default"
+            )
+            assert assigned == ({"x": one, "y": two} if "Assign" in keys else {})
+            assert found == (three if "Output" in keys else "default")
+            assert variables == given
+
+
+def test_the_context_object_holds_the_input_and_the_start_time():
+    """Its values are the placeholders docs/testing.md lists."""
+    for given, start in itertools.product([*SCALARS, *NESTED], ["then", "now"]):
+        assert testing.execution_context(given, start) == {
+            "Execution": {
+                "Id": "arn:aws:states:us-east-1:123456789012:execution:"
+                "machine:execution",
+                "Input": given,
+                "Name": "execution",
+                "RoleArn": "arn:aws:iam::123456789012:role/machine",
+                "StartTime": start,
+                "RedriveCount": 0,
             },
-        },
-    }
-    start = "2026-03-31T15:30:00.000Z"
-    now = "2026-03-31T15:30:10.000Z"
-    functions = {"now": lambda picture=None: now}
-    read = testing.run(definition, {}, start_time=start, functions=functions).output
-    assert read == {"first": [start, start], "branch": [[start, start]], "now": now}
-
-
-@pytest.mark.parametrize(
-    "failed, total, count, percentage, expected",
-    [
-        (1, 3, 0, 0, True),
-        (1, 3, 1, 100, False),
-        (3, 3, 1, 100, True),
-        (3, 3, 3, 100, False),
-        (1, 3, 0, 100, False),
-        (1, 3, 100_000, 34, False),
-        (1, 3, 100_000, 33, True),
-        (1, 4, 100_000, 25, False),
-        (1, 4, 100_000, 24, True),
-        (1, 3, 0, 50, False),
-        (3, 3, 0, 50, True),
-        (1, 3, 5, 0, False),
-        (3, 3, 5, 0, False),
-        (2, 3, 1, 90, True),
-        (2, 3, 5, 50, True),
-        (2, 5, 1, 100, True),
-        (2, 5, 2, 100, False),
-        (2, 5, 100_000, 34, True),
-        (2, 5, 100_000, 39, True),
-        (2, 5, 100_000, 40, False),
-    ],
-)
-def test_exceeds(failed, total, count, percentage, expected):
-    """Each case was a distributed Map run in Step Functions."""
-    assert testing.exceeds(failed, total, count, percentage) is expected
-
-
-def distributed(child: dict | None = None, **fields) -> dict:
-    """A distributed Map over the input. Its child by default fails with Boom on
-    an item marked fail and returns n otherwise."""
-    if child is None:
-        child = failing("{% $states.input.fail %}", "{% $states.input.n %}")
-    return machine(
-        {
-            "Type": "Map",
-            "Items": "{% $states.input %}",
-            "ItemProcessor": {
-                "ProcessorConfig": {"Mode": "DISTRIBUTED", "ExecutionType": "STANDARD"},
-                **child,
+            "StateMachine": {
+                "Id": "arn:aws:states:us-east-1:123456789012:stateMachine:machine",
+                "Name": "machine",
             },
-            "End": True,
-            **fields,
         }
-    )
 
 
-def failing(condition: str, output: str) -> dict:
-    """A processor that fails with Boom when condition holds and otherwise
-    returns output."""
-    return {
-        "StartAt": "check",
-        "States": {
-            "check": {
-                "Type": "Choice",
-                "Choices": [{"Condition": condition, "Next": "fail"}],
-                "Default": "ok",
-            },
-            "fail": {"Type": "Fail", "Error": "Boom", "Cause": "c"},
-            "ok": {"Type": "Succeed", "Output": output},
-        },
+def test_a_state_adds_its_name_its_retries_and_a_token_where_it_has_one():
+    """A callback Task and a .sync one have a token; a request-response one
+    has none (measured)."""
+    context = {"Execution": {"StartTime": "then"}, "StateMachine": {"Name": "m"}}
+    given = copy.deepcopy(context)
+    resource = "arn:aws:states:::states:startExecution"
+    kinds = ["Task", "Parallel", "Map", "Pass", "Wait", "Choice", "Succeed", "Fail"]
+    for kind, name, retries in itertools.product(kinds, ["s", "é"], [0, 2]):
+        for suffix in ["", ".sync", ".sync:2", ".waitForTaskToken"]:
+            state = {"Type": kind}
+            if kind == "Task":
+                state["Resource"] = resource + suffix
+            found = testing.entered(context, name, state, retries)
+            counts = {"RetryCount": retries} if kind in kinds[:3] else {}
+            assert found == {
+                **context,
+                "State": {"EnteredTime": "then", "Name": name, **counts},
+                **({"Task": {"Token": "token"}} if kind == "Task" and suffix else {}),
+            }
+            assert context == given
+
+
+def test_a_state_goes_where_it_says_with_what_is_assigned_on_the_way():
+    own, rule, catcher = {"x": 1}, {"y": 2}, {"z": 3}
+    ways = {
+        "Next": ("a", [("a", own)]),
+        "Default": ("b", [("b", own)]),
+        "Choices": ([{"Next": "c", "Assign": rule}, {"Next": "d"}], None),
+        "Catch": ([{"Next": "e", "Assign": catcher}], None),
     }
-
-
-def test_a_distributed_map_tolerates_failed_children():
-    items = [{"n": 1, "fail": False}, {"n": 2, "fail": True}]
-    with pytest.raises(asl.Failure) as failure:
-        asl.run(distributed(), items)
-    assert failure.value.error == "States.ExceedToleratedFailureThreshold"
-    assert asl.run(distributed(ToleratedFailureCount="{% 1 %}"), items) == [
-        1,
-        {"Status": "FAILED", "Error": "Boom", "Cause": "c"},
-    ]
-
-
-def test_a_failed_batch_counts_its_items():
-    items = [{"n": n, "fail": n == 2} for n in range(1, 6)]
-    child = failing(
-        "{% true in $states.input.Items.fail %}", "{% $states.input.Items.n %}"
-    )
-    batcher = {"MaxItemsPerBatch": 2}
-    with pytest.raises(asl.Failure, match="ExceedToleratedFailureThreshold"):
-        asl.run(distributed(child, ItemBatcher=batcher, ToleratedFailureCount=1), items)
-    assert asl.run(
-        distributed(child, ItemBatcher=batcher, ToleratedFailurePercentage=40), items
-    ) == [{"Status": "FAILED", "Error": "Boom", "Cause": "c"}, [3, 4], 5]
-
-
-def test_a_batch_holds_what_the_item_selector_selects():
-    # Step Functions selects each item, then batches what it selected
-    # (TestState; measured).
-    child = {"StartAt": "c", "States": {"c": {"Type": "Succeed"}}}
-    selector = {
-        "item": "{% $states.context.Map.Item.Value %}",
-        "at": "{% $states.context.Map.Item.Index %}",
+    expected = {
+        "Next": [("a", own)],
+        "Default": [("b", own)],
+        "Choices": [("c", rule), ("d", {})],
+        "Catch": [("e", catcher)],
     }
-    batcher = {"MaxItemsPerBatch": 2, "BatchInput": {"c": "x"}}
-    assert asl.run(
-        distributed(child, ItemSelector=selector, ItemBatcher=batcher), ["a", "b", "c"]
-    ) == [
-        {
-            "Items": [{"item": "a", "at": 0}, {"item": "b", "at": 1}],
-            "BatchInput": {"c": "x"},
-        },
-        {"Items": [{"item": "c", "at": 2}], "BatchInput": {"c": "x"}},
-    ]
+    for size in range(len(ways) + 1):
+        for keys in combinations(ways, size):
+            state = {"Assign": own, **{key: ways[key][0] for key in keys}}
+            found = testing.transitions(state)
+            assert found == [way for key in keys for way in expected[key]]
 
 
-def test_an_object_of_items():
-    child = {"StartAt": "c", "States": {"c": {"Type": "Succeed"}}}
-    selector = {
-        "value": "{% $states.context.Map.Item.Value %}",
-        "key": "{% $states.context.Map.Item.Key %}",
-        "index": "{% $states.context.Map.Item.Index %}",
-    }
-    items = {"a": 1, "b": {"x": 2}}
-    assert asl.run(distributed(child, ItemSelector=selector), items) == [
-        {"value": 1, "key": "a", "index": 0},
-        {"value": {"x": 2}, "key": "b", "index": 1},
-    ]
-    assert asl.run(distributed(child), items) == [
-        {"Key": "a", "Value": 1},
-        {"Key": "b", "Value": {"x": 2}},
-    ]
+def test_what_reaches_a_state_is_every_state_with_a_path_to_it():
+    names = "abcd"
+    paths = [(one, other) for one in names for other in names if one != other]
+    for picked in itertools.chain.from_iterable(
+        combinations(paths, size) for size in range(5)
+    ):
+        states: dict[str, dict[str, object]] = {
+            name: {"Choices": [{"Next": to} for at, to in picked if at == name]}
+            for name in names
+        }
+        # A path of four states has three steps.
+        expected = {
+            start
+            for start in names
+            for path in itertools.permutations(names, 4)
+            for end in range(4)
+            if path[0] == start
+            and path[end] == "a"
+            and all(step in picked for step in itertools.pairwise(path[: end + 1]))
+        }
+        assert testing.reaching(states, "a") == expected
 
 
-def test_an_item_reader_and_a_result_writer():
-    reader = {
-        "Resource": "arn:aws:states:::s3:getObject",
-        "ReaderConfig": {"InputType": "JSON"},
-        "Arguments": {"Bucket": "b", "Key": "{% 'items.json' %}"},
-    }
-    child = {"StartAt": "c", "States": {"c": {"Type": "Succeed"}}}
-    read = []
-
-    def items(evaluated):
-        read.append(evaluated)
-        return [1, 2]
-
-    assert asl.run(distributed(child, ItemReader=reader), {}, {"s": items}) == [1, 2]
-    assert read == [{"Bucket": "b", "Key": "items.json"}]
-    writer = {
-        "Resource": "arn:aws:states:::s3:putObject",
-        "Arguments": {"Bucket": "b", "Prefix": "p"},
-    }
-    written = asl.run(distributed(child, ResultWriter=writer, Label="l"), [1])
-    assert written == {
-        "MapRunArn": f"{asl.MAP_RUN}/l:run",
-        "ResultWriterDetails": {"Bucket": "b", "Key": "p/run/manifest.json"},
-    }
+def test_every_state_is_found_once_however_deep():
+    done = {"Type": "Succeed"}
+    for branches, deep in itertools.product(range(3), range(4)):
+        inner: dict[str, object] = {"StartAt": "x", "States": {"x": done}}
+        names = ["x"]
+        for level in range(deep):
+            others = [
+                {"StartAt": f"b{level}{i}", "States": {f"b{level}{i}": done}}
+                for i in range(branches)
+            ]
+            holding = (
+                {"Type": "Parallel", "Branches": [inner, *others]}
+                if level % 2
+                else {"Type": "Map", "ItemProcessor": inner}
+            )
+            names = [f"n{level}", *names]
+            names += [f"b{level}{i}" for i in range(branches if level % 2 else 0)]
+            inner = {"StartAt": f"n{level}", "States": {f"n{level}": holding}}
+        assert [name for name, _ in testing.every_state(inner)] == names
 
 
-ROOT = Path(__file__).parent.parent
-
-
-def test_the_guide_runs(monkeypatch, tmp_path):
-    """The test docs/testing.md shows passes as written, next to the workflow
-    of the README saved as app.py."""
-    (tmp_path / "app.py").write_text((ROOT / "examples" / "orders.py").read_text())
-    monkeypatch.chdir(tmp_path)
-    guide = (ROOT / "docs" / "testing.md").read_text()
-    (code,) = re.findall(
-        r"^```python\n(from sfnx.*?)^```", guide, re.DOTALL | re.MULTILINE
-    )
-    namespace: dict[str, object] = {}
-    exec(code, namespace)
-    tests = [f for name, f in namespace.items() if name.startswith("test_")]
-    assert len(tests) == 2
-    for test in tests:
-        assert callable(test)
-        test()
-
-
-def test_an_execution_records_the_states_and_the_calls():
-    definition = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "get",
-        "States": {
-            "get": {
-                "Type": "Task",
-                "Resource": "arn:aws:states:::aws-sdk:s3:getObject",
-                "Arguments": {"Key": "{% $states.input.key %}"},
-                "Retry": [{"ErrorEquals": ["Busy"]}],
-                "Next": "done",
-            },
-            "done": {"Type": "Succeed"},
-        },
-    }
-    answers = iter([testing.Failure("Busy"), {"Body": "b"}])
-
-    def tasks(call: testing.Call) -> object:
-        answer = next(answers)
-        if isinstance(answer, testing.Failure):
-            raise answer
-        return answer
-
-    execution = testing.run(definition, {"key": "k"}, tasks)
-    call = testing.Call("get", "arn:aws:states:::aws-sdk:s3:getObject", {"Key": "k"})
-    assert execution.output == {"Body": "b"}
-    assert (execution.error, execution.cause) == (None, None)
-    assert execution.states == ("get", "done")
-    assert execution.calls == (call, call)
-    assert repr(execution) == (
-        f"Execution(states=('get', 'done'), calls=({call!r}, {call!r}),"
-        " output={'Body': 'b'})"
-    )
-
-
-def test_a_failed_execution_raises_its_failure_when_the_output_is_read():
-    fail = machine({"Type": "Fail", "Error": "Boom", "Cause": "why"})
-    execution = testing.run(fail, {})
-    assert (execution.error, execution.cause) == ("Boom", "why")
-    assert execution.states == ("s",)
-    with pytest.raises(testing.Failure) as failure:
-        _ = execution.output
-    assert (failure.value.error, failure.value.cause) == ("Boom", "why")
-    assert repr(execution) == (
-        "Execution(states=('s',), calls=(), error='Boom', cause='why')"
-    )
-
-
-def test_an_exception_from_the_tasks_function_reaches_the_test():
-    task = machine({"Type": "Task", "Resource": LAMBDA, "End": True})
-
-    def tasks(call: testing.Call) -> object:
-        raise KeyError(call.state)
-
-    with pytest.raises(KeyError):
-        testing.run(task, {}, tasks)
-    with pytest.raises(ValueError, match="s calls .*lambda:invoke, and run"):
-        testing.run(task, {})
-
-
-def test_functions_are_replaced_for_the_run_only():
-    now = machine({"Type": "Succeed", "Output": "{% $now() %}"})
-    fixed = testing.run(now, {}, functions={"now": lambda: "then"})
-    assert fixed.output == "then"
-    assert testing.run(now, {}).output != "then"
-
-
-def test_a_choice_without_a_match_or_a_default_fails():
-    choice = machine(
-        {"Type": "Choice", "Choices": [{"Condition": "{% false %}", "Next": "t"}]}
-    )
-    choice["States"]["t"] = {"Type": "Succeed"}
-    assert testing.run(choice, {}).error == "States.NoChoiceMatched"
-
-
-@pytest.mark.parametrize(
-    "definition, message",
-    [
-        (
-            {"StartAt": "s", "States": {"s": {"Type": "Pass", "End": True}}},
-            "s: the state is in JSONPath, as the definition does not set QueryLanguage",
-        ),
-        (
-            {
-                "QueryLanguage": "JSONPath",
-                "StartAt": "s",
-                "States": {"s": {"Type": "Pass", "End": True}},
-            },
-            "s: the state is in JSONPath",
-        ),
-        (
-            {
-                "StartAt": "m",
-                "States": {
-                    "m": {
-                        "Type": "Map",
-                        "QueryLanguage": "JSONata",
-                        "Items": [1],
-                        "ItemProcessor": {
-                            "StartAt": "p",
-                            "States": {"p": {"Type": "Pass", "End": True}},
-                        },
-                        "End": True,
-                    }
-                },
-            },
-            "p: the state is in JSONPath",
-        ),
-        (
-            machine({"Type": "Pass", "QueryLanguage": "JSONPath", "End": True}),
-            "s: QueryLanguage JSONPath is not run",
-        ),
-        (machine({"Type": "Activity"}), "s: the state type Activity is not run"),
-        (
-            machine({"Type": "Pass", "Result": {}, "End": True}),
-            "s: Result is not run",
-        ),
-        (
-            machine({"Type": "Task", "Resource": LAMBDA, "Parameters": {}}),
-            "s: Parameters is not run",
-        ),
-        (
-            {**machine({"Type": "Succeed"}), "Extra": 1},
-            "the definition: Extra is not run",
-        ),
-        (
-            machine(
-                {
-                    "Type": "Task",
-                    "Resource": LAMBDA,
-                    "Catch": [{"ErrorEquals": ["A"], "Next": "s", "ResultPath": "$"}],
-                    "End": True,
-                }
-            ),
-            "s.Catch: ResultPath is not run",
-        ),
-        (
-            machine(
-                {
-                    "Type": "Choice",
-                    "Choices": [
-                        {"Variable": "$.a", "BooleanEquals": True, "Next": "s"}
-                    ],
-                }
-            ),
-            "s.Choices: Variable is not run",
-        ),
-        (
-            machine(
-                {
-                    "Type": "Parallel",
-                    "Branches": [
-                        {
-                            "StartAt": "t",
-                            "States": {
-                                "t": {"Type": "Pass", "Parameters": {}, "End": True}
-                            },
-                        }
-                    ],
-                    "End": True,
-                }
-            ),
-            "t: Parameters is not run",
-        ),
-        (
-            machine(
-                {
-                    "Type": "Map",
-                    "Items": [],
-                    "ItemProcessor": {
-                        "StartAt": "t",
-                        "States": {"t": {"Type": "Succeed"}},
-                        "Extra": 1,
-                    },
-                    "End": True,
-                }
-            ),
-            "s.ItemProcessor: Extra is not run",
-        ),
-        (
-            machine(
-                {
-                    "Type": "Map",
-                    "Items": [],
-                    "ItemBatcher": {"MaxItemsPerBatch": 1, "Extra": 1},
-                    "ItemProcessor": {
-                        "ProcessorConfig": {"Mode": "DISTRIBUTED"},
-                        "StartAt": "t",
-                        "States": {"t": {"Type": "Succeed"}},
-                    },
-                    "End": True,
-                }
-            ),
-            "s.ItemBatcher: Extra is not run",
-        ),
-    ],
-)
-def test_what_the_runner_does_not_interpret_is_rejected_before_it_runs(
-    definition, message
-):
-    with pytest.raises(testing.Unsupported, match=message):
-        testing.run(definition, {})
-
-
-def jsonpath_end(end: dict) -> dict:
-    """A JSONata Pass that leads to an end in the definition's JSONPath."""
-    return {
-        "StartAt": "p",
-        "States": {
-            "p": {
-                "Type": "Pass",
-                "QueryLanguage": "JSONata",
-                "Output": {"a": 1},
-                "Next": "e",
-            },
-            "e": end,
-        },
-    }
-
-
-@pytest.mark.parametrize(
-    "end, output, error",
-    [
-        ({"Type": "Succeed"}, {"a": 1}, None),
-        (
-            {"Type": "Succeed", "Comment": "done", "QueryLanguage": "JSONPath"},
-            {"a": 1},
-            None,
-        ),
-        ({"Type": "Fail", "Error": "Failed", "Cause": "no"}, None, ("Failed", "no")),
-        ({"Type": "Fail"}, None, ("", "")),
-    ],
-)
-def test_a_succeed_or_a_fail_that_runs_the_same_in_jsonpath_runs(end, output, error):
-    """Neither has a field JSONPath reads otherwise, so it does what it
-    would in JSONata."""
-    execution = testing.run(jsonpath_end(end), {})
-    if error is None:
-        assert execution.output == output
-    else:
-        assert (execution.error, execution.cause) == error
-
-
-@pytest.mark.parametrize(
-    "end",
-    [
-        {"Type": "Succeed", "OutputPath": "$.a"},
-        {"Type": "Fail", "CausePath": "$.a"},
-        # JSONPath takes the text as it is, where JSONata evaluates it.
-        {"Type": "Fail", "Error": "Failed", "Cause": "{% 'no' %}"},
-    ],
-)
-def test_a_succeed_or_a_fail_that_runs_otherwise_in_jsonpath_is_rejected(end):
-    with pytest.raises(testing.Unsupported, match="e: the state is in JSONPath"):
-        testing.run(jsonpath_end(end), {})
+def test_the_fields_of_states_are_those_a_path_names_first():
+    """Step Functions looks at a path that starts at $states (measured)."""
+    fields = ["input", "result", "context", "errorOutput", "foo"]
+    wrapped = ["{}", "[{}]", "$count([{}])", "$map([1], function($v) {{ {} }})"]
+    wrapped += ["{{'k': {}}}", "1 + {}", "({}; 1)", "$x[{} = 1]"]
+    for size in range(3):
+        for picked in itertools.permutations(fields, size):
+            for shape in wrapped:
+                read = [f"$states.{f}.x[0]" for f in picked] or ["1"]
+                read = [r.replace("states.foo", "states.`foo`") for r in read]
+                code = " & ".join(shape.format(r) for r in read)
+                assert testing.states_fields(jsonata.Jsonata(code).ast) == set(picked)
+    for other in ["$states", "'$states.result'", "$x.result", "($states).result"]:
+        assert testing.states_fields(jsonata.Jsonata(other).ast) == set()
 
 
 # What ValidateStateMachineDefinition rejects and accepts (measured).
@@ -1007,194 +934,207 @@ def mapped(mode: str) -> dict:
     )
 
 
-@pytest.mark.parametrize(
-    "definition, message",
-    [
-        (output("{% (1 %}"), r"a.Output: \(1 does not parse"),
-        (output("{% 1e400 %}"), "a.Output: 1e400 does not parse"),
-        (output("{% 1 /* c %}"), r"a.Output: 1 /\* c does not parse"),
-        (output({"k": ["{% (1 %}"]}), "a.Output: .* does not parse"),
-        (
-            states("a", a=ends({"Type": "Pass", "Assign": {"Comment": "{% (1 %}"}})),
-            "a.Assign: .* does not parse",
+# What Step Functions rejects, each with the message.
+REJECTED: list[tuple[dict, str]] = [
+    (output("{% (1 %}"), r"a.Output: \(1 does not parse"),
+    (output("{% 1e400 %}"), "a.Output: 1e400 does not parse"),
+    (output("{% 1 /* c %}"), r"a.Output: 1 /\* c does not parse"),
+    (output({"k": ["{% (1 %}"]}), "a.Output: .* does not parse"),
+    (
+        states("a", a=ends({"Type": "Pass", "Assign": {"Comment": "{% (1 %}"}})),
+        "a.Assign: .* does not parse",
+    ),
+    (states("zz", a=ends({"Type": "Pass"})), "StartAt: there is no state zz"),
+    (states("a", a=pass_to("zz")), "a: there is no state zz to go to"),
+    (
+        states("a", a=choice({"Next": "a"}, "zz")),
+        "a: there is no state zz to go to",
+    ),
+    (caught(Next="zz"), "t: there is no state zz to go to"),
+    (output("{% $states.result %}"), r"a.Output: \$states has no result here"),
+    (output("{% $states.result.x %}"), r"\$states has no result"),
+    (output("{% $states.result[0] %}"), r"\$states has no result"),
+    (output("{% $states.`result` %}"), r"\$states has no result"),
+    (output("{% $count([$states.result]) %}"), r"\$states has no result"),
+    (output("{% $states.foo %}"), r"\$states has no foo"),
+    (output("{% $states.result %}", {"Type": "Wait", "Seconds": 0}), "result"),
+    (
+        states("a", a={**DONE, "Output": "{% $states.result %}"}),
+        r"a.Output: \$states has no result",
+    ),
+    (
+        states("a", a=ends({"Type": "Pass", "Assign": {"v": "{% $states.result %}"}})),
+        r"a.Assign: \$states has no result",
+    ),
+    (
+        states(
+            "a",
+            a=choice({"Next": "s", "Output": "{% $states.result %}"}, "s"),
+            s=DONE,
         ),
-        (states("zz", a=ends({"Type": "Pass"})), "StartAt: there is no state zz"),
-        (states("a", a=pass_to("zz")), "a: there is no state zz to go to"),
-        (
-            states("a", a=choice({"Next": "a"}, "zz")),
-            "a: there is no state zz to go to",
+        r"a.Choices: \$states has no result",
+    ),
+    (
+        states("t", t=ends({**TASK, "Arguments": "{% $states.result %}"})),
+        r"t.Arguments: \$states has no result",
+    ),
+    (
+        output("{% $states.errorOutput %}", TASK),
+        r"a.Output: \$states has no errorOutput",
+    ),
+    (
+        states("a", a={"Type": "Fail", "Cause": "{% $states.errorOutput %}"}),
+        r"a.Cause: \$states has no errorOutput",
+    ),
+    (caught(Output="{% $states.result %}"), r"t.Catch: \$states has no result"),
+    (
+        states("a", a=assigns_x("p"), p=ends(fan())),
+        "b: x is assigned on the way into this branch",
+    ),
+    (
+        states("c", c=choice({"Next": "p", "Assign": {"x": 1}}, "p"), p=ends(fan())),
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "c",
+            c=choice({"Next": "a"}, "p"),
+            a=assigns_x("p"),
+            p=ends(fan()),
         ),
-        (caught(Next="zz"), "t: there is no state zz to go to"),
-        (output("{% $states.result %}"), r"a.Output: \$states has no result here"),
-        (output("{% $states.result.x %}"), r"\$states has no result"),
-        (output("{% $states.result[0] %}"), r"\$states has no result"),
-        (output("{% $states.`result` %}"), r"\$states has no result"),
-        (output("{% $count([$states.result]) %}"), r"\$states has no result"),
-        (output("{% $states.foo %}"), r"\$states has no foo"),
-        (output("{% $states.result %}", {"Type": "Wait", "Seconds": 0}), "result"),
-        (
-            states("a", a={**DONE, "Output": "{% $states.result %}"}),
-            r"a.Output: \$states has no result",
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "p",
+            p=fan(Next="a"),
+            a=assigns_x("c"),
+            c=choice({"Next": "p"}, "s"),
+            s=DONE,
         ),
-        (
-            states(
-                "a", a=ends({"Type": "Pass", "Assign": {"v": "{% $states.result %}"}})
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "p",
+            p=fan(Assign={"x": 1}, Next="c"),
+            c=choice({"Next": "p"}, "s"),
+            s=DONE,
+        ),
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "q",
+            q=pass_to("p", Assign={"x": 1}),
+            p=ends(fan()),
+        ),
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "t",
+            t={
+                **TASK,
+                "Next": "p",
+                "Catch": [
+                    {"ErrorEquals": ["States.ALL"], "Assign": {"x": 1}, "Next": "p"}
+                ],
+            },
+            p=ends(fan()),
+        ),
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "a",
+            a=assigns_x("p"),
+            p=ends(
+                {
+                    "Type": "Parallel",
+                    "Branches": [{"StartAt": "q", "States": {"q": ends(fan())}}],
+                }
             ),
-            r"a.Assign: \$states has no result",
         ),
-        (
-            states(
-                "a",
-                a=choice({"Next": "s", "Output": "{% $states.result %}"}, "s"),
-                s=DONE,
-            ),
-            r"a.Choices: \$states has no result",
-        ),
-        (
-            states("t", t=ends({**TASK, "Arguments": "{% $states.result %}"})),
-            r"t.Arguments: \$states has no result",
-        ),
-        (
-            output("{% $states.errorOutput %}", TASK),
-            r"a.Output: \$states has no errorOutput",
-        ),
-        (
-            states("a", a={"Type": "Fail", "Cause": "{% $states.errorOutput %}"}),
-            r"a.Cause: \$states has no errorOutput",
-        ),
-        (caught(Output="{% $states.result %}"), r"t.Catch: \$states has no result"),
-        (
-            states("a", a=assigns_x("p"), p=ends(fan())),
-            "b: x is assigned on the way into this branch",
-        ),
-        (
-            states(
-                "c", c=choice({"Next": "p", "Assign": {"x": 1}}, "p"), p=ends(fan())
-            ),
-            "b: x is assigned",
-        ),
-        (
-            states(
-                "c",
-                c=choice({"Next": "a"}, "p"),
-                a=assigns_x("p"),
-                p=ends(fan()),
-            ),
-            "b: x is assigned",
-        ),
-        (
-            states(
-                "p",
-                p=fan(Next="a"),
-                a=assigns_x("c"),
-                c=choice({"Next": "p"}, "s"),
-                s=DONE,
-            ),
-            "b: x is assigned",
-        ),
-        (
-            states(
-                "p",
-                p=fan(Assign={"x": 1}, Next="c"),
-                c=choice({"Next": "p"}, "s"),
-                s=DONE,
-            ),
-            "b: x is assigned",
-        ),
-        (
-            states(
-                "q",
-                q=pass_to("p", Assign={"x": 1}),
-                p=ends(fan()),
-            ),
-            "b: x is assigned",
-        ),
-        (
-            states(
-                "t",
-                t={
-                    **TASK,
-                    "Next": "p",
-                    "Catch": [
-                        {"ErrorEquals": ["States.ALL"], "Assign": {"x": 1}, "Next": "p"}
+        "b: x is assigned",
+    ),
+    (
+        states(
+            "p",
+            p=ends(
+                {
+                    "Type": "Parallel",
+                    "Branches": [
+                        {
+                            "StartAt": "a",
+                            "States": {"a": assigns_x("q"), "q": ends(fan())},
+                        }
                     ],
-                },
-                p=ends(fan()),
+                }
             ),
-            "b: x is assigned",
         ),
-        (
-            states(
-                "a",
-                a=assigns_x("p"),
-                p=ends(
-                    {
-                        "Type": "Parallel",
-                        "Branches": [{"StartAt": "q", "States": {"q": ends(fan())}}],
-                    }
-                ),
-            ),
-            "b: x is assigned",
+        "b: x is assigned",
+    ),
+    (mapped("INLINE"), "b: x is assigned"),
+    (mapped("DISTRIBUTED"), "b: x is assigned"),
+    # A state no state goes to, however far what it goes to leads.
+    (states("a", a=ends(PASS), b=DONE), "b: no state goes to it"),
+    (states("a", a=ends(PASS), b=pass_to("a")), "b: no state goes to it"),
+    (states("a", a=ends(PASS), b=pass_to("c"), c=DONE), "b: no state goes to it"),
+    (states("a", a=processing(x=DONE, y=DONE)), "y: no state goes to it"),
+    # No state ends anything.
+    (states("a", a=pass_to("a")), "States: no state ends the execution"),
+    (
+        states("a", a=choice({"Next": "b"}, "a"), b=pass_to("a")),
+        "States: no state ends the execution",
+    ),
+    # A name or a Label used twice, in branches and Maps too.
+    (
+        states("p", p={**fan(), "Next": "b"}, b=DONE),
+        "b: another state has this name",
+    ),
+    (
+        states(
+            "p",
+            p=ends({"Type": "Parallel", "Branches": [assigning(), assigning()]}),
         ),
-        (
-            states(
-                "p",
-                p=ends(
-                    {
-                        "Type": "Parallel",
-                        "Branches": [
-                            {
-                                "StartAt": "a",
-                                "States": {"a": assigns_x("q"), "q": ends(fan())},
-                            }
-                        ],
-                    }
-                ),
-            ),
-            "b: x is assigned",
-        ),
-        (mapped("INLINE"), "b: x is assigned"),
-        (mapped("DISTRIBUTED"), "b: x is assigned"),
-        # A state no state goes to, however far what it goes to leads.
-        (states("a", a=ends(PASS), b=DONE), "b: no state goes to it"),
-        (states("a", a=ends(PASS), b=pass_to("a")), "b: no state goes to it"),
-        (states("a", a=ends(PASS), b=pass_to("c"), c=DONE), "b: no state goes to it"),
-        (states("a", a=processing(x=DONE, y=DONE)), "y: no state goes to it"),
-        # No state ends anything.
-        (states("a", a=pass_to("a")), "States: no state ends the execution"),
-        (
-            states("a", a=choice({"Next": "b"}, "a"), b=pass_to("a")),
-            "States: no state ends the execution",
-        ),
-        # A name or a Label used twice, in branches and Maps too.
-        (
-            states("p", p={**fan(), "Next": "b"}, b=DONE),
-            "b: another state has this name",
-        ),
-        (
-            states(
-                "p",
-                p=ends({"Type": "Parallel", "Branches": [assigning(), assigning()]}),
-            ),
-            "b: another state has this name",
-        ),
-        (states("a", a=processing(a=DONE)), "a: another state has this name"),
-        (
-            states(
-                "m", m={**labelled("L", "x"), "Next": "n"}, n=ends(labelled("L", "y"))
-            ),
-            "n: another Map has the Label L",
-        ),
-    ],
-)
-def test_what_step_functions_rejects_is_rejected_before_it_runs(definition, message):
-    with pytest.raises(testing.InvalidDefinition, match=message):
-        testing.run(definition, {}, lambda call: {})
+        "b: another state has this name",
+    ),
+    (states("a", a=processing(a=DONE)), "a: another state has this name"),
+    (
+        states("m", m={**labelled("L", "x"), "Next": "n"}, n=ends(labelled("L", "y"))),
+        "n: another Map has the Label L",
+    ),
+]
 
 
-@pytest.mark.parametrize(
-    "definition",
-    [
+def inside(definition: dict, shape: str) -> dict:
+    """The same states in a branch, or in the processor of a Map."""
+    held = {key: definition[key] for key in ("StartAt", "States")}
+    if shape == "branch":
+        other = {"StartAt": "beside", "States": {"beside": DONE}}
+        holder: dict[str, object] = {"Type": "Parallel", "Branches": [other, held]}
+    else:
+        holder = {"Type": "Map", "Items": [], "ItemProcessor": held}
+    return states("outer", outer=ends(holder))
+
+
+@pytest.mark.parametrize("shape", ["alone", "branch", "processor"])
+def test_what_step_functions_rejects_is_rejected_wherever_it_is(shape):
+    for definition, message in REJECTED:
+        given = copy.deepcopy(definition)
+        if shape != "alone":
+            if "no state ends" in message:
+                continue
+            definition = inside(definition, shape)
+        with pytest.raises(testing.InvalidDefinition, match=message):
+            testing.check(definition)
+        assert shape != "alone" or definition == given
+
+
+# What Step Functions accepts, each easy to take for one it rejects.
+ACCEPTED: list[dict] = [
+    *[
         states("a", a=ends({"Type": "Pass", "Comment": "{% (1 %}"})),
         states("a", a=choice({"Next": "s", "Comment": "{% (1 %}"}, "s"), s=DONE),
         caught(Comment="{% (1 %}"),
@@ -1279,14 +1219,8 @@ def test_what_step_functions_rejects_is_rejected_before_it_runs(definition, mess
         # A Label may be a state's name.
         states("L", L=ends(labelled("L", "x"))),
     ],
-)
-def test_what_step_functions_accepts_runs(definition):
-    testing.run(definition, {}, lambda call: {})
-
-
-@pytest.mark.parametrize(
-    "definition",
-    [
+    # The end may be in a branch, and a branch needs none of its own.
+    *[
         # The end may be in a branch, and a branch needs none of its own.
         states(
             "p",
@@ -1295,539 +1229,178 @@ def test_what_step_functions_accepts_runs(definition):
         ),
         states("a", a=processing(x=pass_to("x"))),
     ],
-)
-def test_what_step_functions_accepts_runs_even_where_it_cannot_end(definition):
-    with pytest.raises(AssertionError, match="did not end within 10,000 states"):
-        testing.run(definition, {}, lambda call: {})
+]
 
 
-def test_a_definition_whose_every_state_sets_jsonata_runs():
-    jsonata = {"QueryLanguage": "JSONata"}
-    processor = {
-        "StartAt": "p",
-        "States": {
-            "p": {
-                **jsonata,
-                "Type": "Pass",
-                "Output": "{% $states.input * 2 %}",
-                "End": True,
-            }
-        },
-    }
-    definition = {
-        "StartAt": "m",
-        "States": {
-            "m": {
-                **jsonata,
-                "Type": "Map",
-                "Items": "{% [1, 2] %}",
-                "ItemProcessor": processor,
-                "End": True,
-            }
-        },
-    }
-    assert testing.run(definition, {}).output == [2, 4]
+@pytest.mark.parametrize("shape", ["alone", "branch", "processor"])
+def test_what_step_functions_accepts_is_accepted_wherever_it_is(shape):
+    for definition in ACCEPTED:
+        given = copy.deepcopy(definition)
+        testing.check(definition if shape == "alone" else inside(definition, shape))
+        assert definition == given
 
 
-@pytest.mark.parametrize(
-    "code, cause",
-    [
-        (
-            '$merge([{"a": 1}, [{"b": 2}]])',
-            "Argument 1 of Object merge must be an array of o",
-        ),
-        (
-            '1 < "a"',
-            (
-                "The values 1 and a either side of operator < must be of the"
-                " same data type"
-            ),
-        ),
-    ],
-)
-def test_an_error_with_values_in_its_message_fails(code, cause):
-    failed = testing.run(
-        machine({"Type": "Succeed", "Output": "{% " + code + " %}"}), {}
-    )
-    assert failed.error == "States.QueryEvaluationError"
-    assert failed.cause == cause
-
-
-def test_an_index_error_from_a_function_reaches_the_test():
-    now = machine({"Type": "Succeed", "Output": "{% $now() %}"})
-
-    def failing() -> str:
-        raise IndexError("now")
-
-    with pytest.raises(IndexError, match="now"):
-        testing.run(now, {}, functions={"now": failing})
-
-
-def test_text_that_is_not_json_fails_to_parse():
-    parsed = machine({"Type": "Succeed", "Output": "{% $parse('{') %}"})
-    assert testing.run(parsed, {}).error == "States.QueryEvaluationError"
-
-
-# What Step Functions gives for the arguments of the functions it adds and of
-# those the runner replaces, measured with TestState or recorded on AWS by
-# tiny-asl-machine's conformance tests.
-@pytest.mark.parametrize(
-    "code, expected",
-    [
-        ("$exists($parse($nothing))", False),
-        ("$exists($parse())", False),
-        ("$exists($parse($match('abc', /x/)[0].match))", False),
-        ("$exists($hash($nothing, 'SHA-256'))", False),
-        ("$exists($hash('a'))", False),
-        ("$hash('a', 'MD5')", "0cc175b9c0f1b6a831c399e269772661"),
-        ("$exists($partition($nothing, 2))", False),
-        ("$partition([1, 2, 3], $nothing)", [[1, 2, 3]]),
-        ("$partition([], $nothing)", [[]]),
-        ("$exists($range($nothing, 3, 1))", False),
-        ("$exists($range(0, $nothing, 1))", False),
-        ("$exists($range(0, 3, $nothing))", False),
-        ("$exists($range(1, 5))", False),
-        ("$exists($range(1, 10, 0.49))", False),
-        ("$range(1.4, 5.6, 2.2)", [1, 3, 5]),
-        ("$range(-1.5, 2.5, 1)", [-1, 0, 1, 2]),
-        ("$partition([1, 2, 3, 4, 5], 2.6)", [[1, 2], [3, 4], [5]]),
-        ("$partition([1, 2, 3])", [[1, 2, 3]]),
-        ("$exists($partition([1, 2, 3], 0.5))", False),
-        ("$random(77) = $random(77)", True),
-        ("$random(1.5) < 1", True),
-        ("$fromMillis(0, '[H01]:[m01]', '+0900')", "09:00"),
-        ("$fromMillis(0, '[H01]', 'utc')", "00"),
-        ("$now('[Z]', 'utc') = $now('[Z]')", True),
-        ("$exists($formatNumber($nothing, '0'))", False),
-        ("$exists($base64decode($nothing))", False),
-        ("$exists($decodeUrlComponent($nothing))", False),
-        ("$exists($fromMillis($nothing))", False),
-        ("$exists($fromMillis('a'))", False),
-        ("$number('12')", 12),
-        ("$number('-1.5e3')", -1500),
-        ("$number('0x1F')", 31),
-        ("$number(true)", 1),
-        ("$exists($number($nothing))", False),
-        ("['1', '2'].$number()", [1, 2]),
-        ("$map(['1', '2'], $number)", [1, 2]),
-        ("($f := $number(?); $f('5'))", 5),
-        ("$toMillis('2026-01-01T00:00:00.123+09:00')", 1767193200123),
-        ("['2026-01-01T00:00:00Z'].$toMillis()", 1767225600000),
-        ("($f := $toMillis(?); $f('2026-01-01T00:00:00Z'))", 1767225600000),
-        ("$map([1, 2], $string)", ["1", "2"]),
-        ("$filter([1, 0], $string)", [1, 0]),
-        ("$map(['a%20b'], $decodeUrlComponent)", "a b"),
-        ("$map(['YQ=='], $base64decode)", "a"),
-        ("($f := $string(?); $f(5))", "5"),
-    ],
-)
-def test_functions_give_what_step_functions_gives(code, expected):
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    assert testing.run(output, {}).output == expected
-
-
-# $range gives a sequence, as measured on Step Functions.
-@pytest.mark.parametrize(
-    "code, expected",
-    [
-        ("$range(1, 9, 9)", 1),
-        ("[$range(1, 9, 9)]", [1]),
-        ("$exists($range(3, 0, 1))", False),
-        ("[$range(3, 0, 1)]", []),
-        ("$range(0, 9, 3)", [0, 3, 6, 9]),
-    ],
-)
-def test_range_gives_a_sequence(code, expected):
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    assert testing.run(output, {}).output == expected
-
-
-@pytest.mark.parametrize(
-    "code, cause",
-    [
-        ("$parse(null)", 'Argument 1 of function "parse"'),
-        ("$hash('a', $nothing)", "Hash algorithm 'null' must be one of"),
-        ("$hash('a', 'sha-256')", "Hash algorithm 'sha-256' must be one of"),
-        ("$hash('a', 'SHA256')", "Hash algorithm 'SHA256' must be one of"),
-        ("$hash(123, 'SHA-256')", 'Argument 1 of function "hash"'),
-        ("$hash()", 'Argument 1 of function "hash"'),
-        ("$hash('a', 'SHA-256', 'x')", 'Argument 3 of function "hash"'),
-        ("$parse(123)", 'Argument 1 of function "parse"'),
-        ("$parse('{}', 1)", 'Argument 2 of function "parse"'),
-        ("$uuid('x')", 'Argument 1 of function "uuid"'),
-        ("$uuid(1, 2)", 'Argument 1 of function "uuid"'),
-        ("$random('seed')", 'Argument 1 of function "random"'),
-        ("$random(null)", 'Argument 1 of function "random"'),
-        ("$random(77, 88)", 'Argument 2 of function "random"'),
-        ("$partition([1, 2, 3], -1)", "Second argument must be zero or greater"),
-        ("$partition([1, 2, 3], '2')", 'Argument 2 of function "partition"'),
-        ("$partition([1, 2, 3], null)", 'Argument 2 of function "partition"'),
-        ("$partition([1, 2, 3], true)", 'Argument 2 of function "partition"'),
-        ("$partition('not-array', 2)", 'Argument 1 of function "partition"'),
-        ("$partition([1, 2, 3], 2, 99)", 'Argument 3 of function "partition"'),
-        ("$range('a', 5, 1)", 'Argument 1 of function "range"'),
-        ("$range(1, 5, null)", 'Argument 3 of function "range"'),
-        ("$range(1, 5, 1, 99)", 'Argument 4 of function "range"'),
-        ("$formatNumber('a', '0')", 'function "formatNumber"'),
-        ("$formatNumber(1, 2)", 'Argument 2 of function "formatNumber"'),
-        ("$formatNumber(1, '0', 'x')", 'Argument 3 of function "formatNumber"'),
-        ("$now(1)", 'Argument 1 of function "now"'),
-        ("$fromMillis(0, 1)", 'Argument 2 of function "fromMillis"'),
-        ("$base64decode(123)", 'Argument 1 of function "base64decode"'),
-        ("$decodeUrlComponent(1)", 'Argument 1 of function "decodeUrlComponent"'),
-        ("$string(1, 1)", 'Argument 2 of function "string"'),
-        ("$string(1, true, 1)", 'Argument 3 of function "string"'),
-        # A text that is not a number, where Python's float() and int() raise.
-        ("$number('a')", 'D3030: Unable to cast value to a number: "a"'),
-        ("$number('')", 'D3030: Unable to cast value to a number: ""'),
-        ("$number('0xzz')", 'D3030: Unable to cast value to a number: "0xzz"'),
-        ("['a'].$number()", 'D3030: Unable to cast value to a number: "a"'),
-        ("$number(null)", "does not match"),
-        # A text that is not a timestamp, where Python's fromisoformat raises,
-        # and null, where jsonata-python raises TypeError.
-        ("$toMillis('invalid')", "D3110: The argument of the toMillis function"),
-        ("$toMillis('2026-13-45T00:00:00Z')", 'Given "2026-13-45T00:00:00Z"'),
-        ("['invalid'].$toMillis()", 'Given "invalid"'),
-        ("$toMillis(null)", 'Argument 1 of function "toMillis"'),
-        ("$toMillis(1)", "does not match"),
-        # A replaced function says how many arguments it takes, as $map asks.
-        ("$map([0.125], $formatNumber)", 'Argument 2 of function "formatNumber"'),
-        ("$number({})", "does not match"),
-        ("$number(1, 2)", "does not match"),
-    ],
-)
-def test_functions_fail_where_step_functions_fails(code, cause):
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    execution = testing.run(output, {})
-    assert execution.error == "States.QueryEvaluationError"
-    assert cause in execution.cause
-
-
-# A function whose signature leaves its first argument to the context reads
-# undefined where nothing gives one, and each item in a filter or a later
-# step of a path, the functions replaced to write as Step Functions does
-# among them (TestState; measured).
-@pytest.mark.parametrize(
-    "code, value",
-    [
-        ("$exists($string()) ? 1 : 0", 0),
-        ("$states.input.m[($exists($string()) ? 1 : 0)]", {"n": "b"}),
-        ("$states.input.s[$substring(1, 1) = 'b']", "ab"),
-        ("$states.input.t.$fromMillis()", "2026-01-01T00:00:00.000Z"),
-    ],
-)
-def test_a_left_out_argument_is_read_from_the_context(code, value):
-    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
-    given = {
-        "m": [{"foo": 1, "n": "a"}, {"n": "b"}],
-        "s": ["ab", "cd"],
-        "t": [1767225600000],
-    }
-    execution = testing.run(output, given)
-    assert execution.output == value
-
-
-# What a Wait reads at run time: Timestamp and Seconds measured with TestState.
-@pytest.mark.parametrize(
-    "field, given, fails",
-    [
-        ("Timestamp", "2016-12-05T21:29:29Z", False),
-        ("Timestamp", "2016-12-05T21:29:29.123456789Z", False),
-        ("Timestamp", "2016-12-05T21:29:29+09:00", False),
-        ("Timestamp", "2016-12-05T21:29Z", False),
-        ("Timestamp", "2016-12-05t21:29:29z", False),
-        ("Timestamp", "2016-12-05 21:29:29Z", True),
-        ("Timestamp", "2016-12-05T21:29:29", True),
-        ("Timestamp", "2016-02-30T21:29:29Z", True),
-        ("Timestamp", "2016-12-05T25:29:29Z", True),
-        ("Timestamp", 1480973369, True),
-        ("Seconds", 0, False),
-        ("Seconds", 0.0, False),
-        ("Seconds", 100_000_000, False),
-        ("Seconds", -1, True),
-        ("Seconds", 1.5, True),
-        ("Seconds", "3", True),
-        ("Seconds", None, True),
-        ("Seconds", True, True),
-    ],
-)
-def test_a_wait_fails_on_what_step_functions_cannot_read(field, given, fails):
-    wait = machine({"Type": "Wait", field: "{% $states.input.v %}", "End": True})
-    execution = testing.run(wait, {"v": given})
-    assert execution.error == ("States.QueryEvaluationError" if fails else None)
-
-
-def inline_map(**fields: object) -> dict:
-    processor = {"StartAt": "p", "States": {"p": {"Type": "Pass", "End": True}}}
-    return machine({"Type": "Map", "ItemProcessor": processor, "End": True, **fields})
-
-
-# The Map tests below follow results LocalStack's Step Functions tests
-# recorded on AWS.
-def test_a_map_without_items_or_processor_config_iterates_its_input_inline():
-    assert testing.run(inline_map(), [1, "two", True]).output == [1, "two", True]
-    assert testing.run(inline_map(), 1).error == "States.QueryEvaluationError"
-
-
-@pytest.mark.parametrize("items", ["1", "'string'", "true", "{'foo': 'bar'}", "null"])
-def test_an_inline_map_fails_on_items_that_are_not_an_array(items):
-    execution = testing.run(inline_map(Items="{% " + items + " %}"), {})
-    assert execution.error == "States.QueryEvaluationError"
-
-
-def test_a_condition_that_is_not_a_boolean_fails():
-    choice = machine(
-        {"Type": "Choice", "Choices": [{"Condition": "{% 1 %}", "Next": "t"}]}
-    )
-    choice["States"]["t"] = {"Type": "Succeed"}
-    execution = testing.run(choice, {})
-    assert (execution.error, execution.cause) == (
-        "States.QueryEvaluationError",
-        "1 is not a boolean",
-    )
-
-
-def test_a_definition_that_never_ends_stops():
-    """It has a state that ends it, as Step Functions requires, which the
-    Choice never goes to."""
-    looping = machine(
+# What the runner does not interpret, each with the message.
+UNSUPPORTED: list[tuple[dict, str]] = [
+    (
+        {"StartAt": "s", "States": {"s": {"Type": "Pass", "End": True}}},
+        "s: the state is in JSONPath, as the definition does not set QueryLanguage",
+    ),
+    (
         {
-            "Type": "Choice",
-            "Choices": [{"Condition": "{% false %}", "Next": "t"}],
-            "Default": "s",
-        }
-    )
-    looping["States"]["t"] = {"Type": "Succeed"}
-    with pytest.raises(AssertionError, match="did not end within 10,000 states"):
-        testing.run(looping, {})
-
-
-def test_an_item_reader_is_a_call_and_iterations_are_entered_states():
-    reader = {
-        "Resource": "arn:aws:states:::s3:getObject",
-        "ReaderConfig": {"InputType": "JSON"},
-        "Arguments": {"Bucket": "b", "Key": "k"},
-    }
-    child = {"StartAt": "c", "States": {"c": {"Type": "Succeed"}}}
-    execution = testing.run(
-        distributed(child, ItemReader=reader), {}, lambda call: [1, 2]
-    )
-    assert execution.output == [1, 2]
-    assert execution.calls == (
-        testing.Call("s", "arn:aws:states:::s3:getObject", {"Bucket": "b", "Key": "k"}),
-    )
-    assert execution.states == ("s", "c", "c")
-
-
-def chain(*states: dict) -> dict:
-    """A machine of the states given, each named by its position and going
-    to the next, the last ending unless it is a Succeed, all reading $v as 0
-    from a first Pass."""
-    named = {"v": {"Type": "Pass", "Assign": {"v": 0}, "Next": "0"}}
-    for position, state in enumerate(states):
-        if position < len(states) - 1:
-            named[str(position)] = {**state, "Next": str(position + 1)}
-        elif state["Type"] == "Succeed":
-            named[str(position)] = state
-        else:
-            named[str(position)] = {**state, "End": True}
-    return {"QueryLanguage": "JSONata", "StartAt": "v", "States": named}
-
-
-OLD_AND_INPUT = {"old": "{% $v %}", "in": "{% $states.input %}"}
-
-
-@pytest.mark.parametrize(
-    "state",
-    [
-        {"Type": "Pass"},
-        {"Type": "Wait", "Seconds": 0},
-    ],
-)
-def test_a_pass_and_a_wait_assign_and_output_and_end(state):
-    """Assign and Output read the variables from before the state, and
-    without an Output the input goes on (measured)."""
-    assigned = {**state, "Assign": {"v": 5}, "Output": OLD_AND_INPUT}
-    assert testing.run(chain(assigned), 1).output == {"old": 0, "in": 1}
-    assert testing.run(chain(state, {"Type": "Succeed"}), 1).output == 1
-    read = {"Type": "Succeed", "Output": "{% $v %}"}
-    assert testing.run(chain(assigned, read), 1).output == 5
-
-
-def choice(test: str) -> dict:
-    """A Choice whose one rule and whose Default both assign and output, each
-    going to a Succeed that reads $v and the input."""
-    return {
-        "QueryLanguage": "JSONata",
-        "StartAt": "c",
-        "States": {
-            "c": {
+            "QueryLanguage": "JSONPath",
+            "StartAt": "s",
+            "States": {"s": {"Type": "Pass", "End": True}},
+        },
+        "s: the state is in JSONPath",
+    ),
+    (
+        {
+            "StartAt": "m",
+            "States": {
+                "m": {
+                    "Type": "Map",
+                    "QueryLanguage": "JSONata",
+                    "Items": [1],
+                    "ItemProcessor": {
+                        "StartAt": "p",
+                        "States": {"p": {"Type": "Pass", "End": True}},
+                    },
+                    "End": True,
+                }
+            },
+        },
+        "p: the state is in JSONPath",
+    ),
+    (
+        machine({"Type": "Pass", "QueryLanguage": "JSONPath", "End": True}),
+        "s: QueryLanguage JSONPath is not run",
+    ),
+    (machine({"Type": "Activity"}), "s: the state type Activity is not run"),
+    (
+        machine({"Type": "Pass", "Result": {}, "End": True}),
+        "s: Result is not run",
+    ),
+    (
+        machine({"Type": "Task", "Resource": LAMBDA, "Parameters": {}}),
+        "s: Parameters is not run",
+    ),
+    (
+        {**machine({"Type": "Succeed"}), "Extra": 1},
+        "the definition: Extra is not run",
+    ),
+    (
+        machine(
+            {
+                "Type": "Task",
+                "Resource": LAMBDA,
+                "Catch": [{"ErrorEquals": ["A"], "Next": "s", "ResultPath": "$"}],
+                "End": True,
+            }
+        ),
+        "s.Catch: ResultPath is not run",
+    ),
+    (
+        machine(
+            {
                 "Type": "Choice",
-                "Choices": [
+                "Choices": [{"Variable": "$.a", "BooleanEquals": True, "Next": "s"}],
+            }
+        ),
+        "s.Choices: Variable is not run",
+    ),
+    (
+        machine(
+            {
+                "Type": "Parallel",
+                "Branches": [
                     {
-                        "Condition": test,
-                        "Next": "end",
-                        "Assign": {"v": "rule"},
-                        "Output": {"by": "rule", "in": "{% $states.input %}"},
+                        "StartAt": "t",
+                        "States": {
+                            "t": {"Type": "Pass", "Parameters": {}, "End": True}
+                        },
                     }
                 ],
-                "Default": "end",
-                "Assign": {"v": "state"},
-                "Output": {"by": "state"},
-            },
-            "end": {
-                "Type": "Succeed",
-                "Output": {"v": "{% $v %}", "out": "{% $states.input %}"},
-            },
-        },
-    }
-
-
-def test_a_choice_assigns_and_outputs_by_the_rule_it_takes_or_by_its_default():
-    """Measured: a rule that matches uses its own Assign and Output and not
-    the state's, and the Default uses the state's."""
-    assert testing.run(choice("{% true %}"), 1).output == {
-        "v": "rule",
-        "out": {"by": "rule", "in": 1},
-    }
-    assert testing.run(choice("{% false %}"), 1).output == {
-        "v": "state",
-        "out": {"by": "state"},
-    }
-    plain = machine(
-        {"Type": "Choice", "Choices": [{"Condition": "{% true %}", "Next": "e"}]}
-    )
-    plain["States"]["e"] = {"Type": "Succeed"}
-    assert testing.run(plain, 1).output == 1
-
-
-def test_a_catcher_outputs_from_the_error_the_input_and_the_old_variables():
-    task = {
-        "Type": "Task",
-        "Resource": LAMBDA,
-        "Catch": [
-            {
-                "ErrorEquals": ["States.ALL"],
-                "Next": "caught",
-                "Assign": {"v": 5},
-                "Output": {**OLD_AND_INPUT, "e": "{% $states.errorOutput.Error %}"},
+                "End": True,
             }
-        ],
-    }
-    definition = chain(task, {"Type": "Succeed"})
-    definition["States"]["caught"] = {
-        "Type": "Succeed",
-        "Output": {"v": "{% $v %}", "out": "{% $states.input %}"},
-    }
-
-    def fail(call: testing.Call) -> object:
-        raise testing.Failure("Boom", "c")
-
-    assert testing.run(definition, 1, fail).output == {
-        "v": 5,
-        "out": {"old": 0, "in": 1, "e": "Boom"},
-    }
-
-
-def test_the_arguments_of_a_parallel_are_the_input_of_every_branch():
-    def branch(name: str) -> dict:
-        return {
-            "StartAt": name,
-            "States": {name: {"Type": "Succeed", "Output": "{% $states.input %}"}},
-        }
-
-    parallel = machine(
-        {
-            "Type": "Parallel",
-            "Arguments": {"a": "{% $states.input.x %}"},
-            "Branches": [branch("b"), branch("c")],
-            "End": True,
-        }
-    )
-    assert testing.run(parallel, {"x": 7}).output == [{"a": 7}, {"a": 7}]
-
-
-def test_the_credentials_of_a_task_are_accepted():
-    task = machine(
-        {
-            "Type": "Task",
-            "Resource": LAMBDA,
-            "Credentials": {"RoleArn": "arn:aws:iam::123456789012:role/r"},
-            "End": True,
-        }
-    )
-    assert testing.run(task, {}, lambda call: "ok").output == "ok"
+        ),
+        "t: Parameters is not run",
+    ),
+    (
+        machine(
+            {
+                "Type": "Map",
+                "Items": [],
+                "ItemProcessor": {
+                    "StartAt": "t",
+                    "States": {"t": {"Type": "Succeed"}},
+                    "Extra": 1,
+                },
+                "End": True,
+            }
+        ),
+        "s.ItemProcessor: Extra is not run",
+    ),
+    (
+        machine(
+            {
+                "Type": "Map",
+                "Items": [],
+                "ItemBatcher": {"MaxItemsPerBatch": 1, "Extra": 1},
+                "ItemProcessor": {
+                    "ProcessorConfig": {"Mode": "DISTRIBUTED"},
+                    "StartAt": "t",
+                    "States": {"t": {"Type": "Succeed"}},
+                },
+                "End": True,
+            }
+        ),
+        "s.ItemBatcher: Extra is not run",
+    ),
+]
 
 
-def waits_of(definition: dict, execution_input: object = None) -> tuple:
-    """The Waits a run tells of, and its execution."""
-    told: list[testing.Wait] = []
-    execution = testing.run(definition, execution_input, on_wait=told.append)
-    return told, execution
+def test_what_the_runner_does_not_interpret_is_unsupported():
+    for definition, message in UNSUPPORTED:
+        with pytest.raises(testing.Unsupported, match=message):
+            testing.check(definition)
 
 
-@pytest.mark.parametrize(
-    "fields, seconds, timestamp",
-    [
-        ({"Seconds": 0}, 0, None),
-        ({"Seconds": "{% 1 + 1 %}"}, 2, None),
-        ({"Timestamp": "2026-01-01T00:00:00Z"}, None, "2026-01-01T00:00:00Z"),
-    ],
-)
-def test_a_wait_tells_what_it_waited_for(fields, seconds, timestamp):
-    told, execution = waits_of(machine(ends({"Type": "Wait", **fields})))
-    assert told == [testing.Wait("s", seconds, timestamp)]
-    assert execution.error is None
-
-
-def test_a_wait_that_cannot_read_what_it_waits_for_tells_nothing():
-    told, execution = waits_of(machine(ends({"Type": "Wait", "Seconds": -1})))
-    assert told == []
-    assert execution.error == "States.QueryEvaluationError"
-
-
-def test_a_wait_tells_before_its_output_is_evaluated():
-    """The Timestamp reads the time before the wait, and the Output after
-    it, where on_wait moved the clock on."""
-    clock = {"now": "2026-01-01T00:00:00Z"}
-    told: list[testing.Wait] = []
-
-    def tell(wait: testing.Wait) -> None:
-        told.append(wait)
-        clock["now"] = "2026-01-01T00:00:01Z"
-
-    wait = {"Type": "Wait", "Timestamp": "{% $now() %}", "Output": "{% $now() %}"}
-    execution = testing.run(
-        machine(ends(wait)),
-        {},
-        functions={"now": lambda picture=None: clock["now"]},
-        on_wait=tell,
-    )
-    assert told == [testing.Wait("s", None, "2026-01-01T00:00:00Z")]
-    assert execution.output == "2026-01-01T00:00:01Z"
-
-
-def test_a_wait_is_told_of_though_its_output_then_fails():
-    wait = {"Type": "Wait", "Seconds": 0, "Output": "{% $states.input.missing %}"}
-    told, execution = waits_of(machine(ends(wait)), {})
-    assert told == [testing.Wait("s", 0, None)]
-    assert execution.error == "States.QueryEvaluationError"
-
-
-def test_a_wait_in_a_branch_or_an_iteration_tells_too():
-    def waiting(name: str) -> dict:
-        return {"StartAt": name, "States": {name: ends({"Type": "Wait", "Seconds": 0})}}
-
-    parallel = ends({"Type": "Parallel", "Branches": [waiting("w1"), waiting("w2")]})
-    mapped = ends({"Type": "Map", "Items": [1, 2, 3], "ItemProcessor": waiting("w")})
-    assert [w.state for w in waits_of(machine(parallel))[0]] == ["w1", "w2"]
-    assert [w.state for w in waits_of(machine(mapped))[0]] == ["w", "w", "w"]
-
-
-def test_what_on_wait_raises_reaches_the_test():
-    def refuse(wait: testing.Wait) -> None:
-        raise LookupError(wait.state)
-
-    wait = machine(ends({"Type": "Wait", "Seconds": 0}))
-    with pytest.raises(LookupError, match="s"):
-        testing.run(wait, None, on_wait=refuse)
+def test_a_state_is_in_its_own_language_or_the_definition_s():
+    """A Succeed or a Fail with no field JSONPath reads otherwise does the
+    same in both, so it runs in either."""
+    same = [
+        {"Type": "Succeed"},
+        {"Type": "Succeed", "Comment": "done"},
+        {"Type": "Fail"},
+        {"Type": "Fail", "Error": "Failed", "Cause": "no"},
+    ]
+    other = [
+        {"Type": "Pass", "End": True},
+        {"Type": "Succeed", "Output": 1},
+        {"Type": "Fail", "Error": "Failed", "Cause": "{% 'no' %}"},
+    ]
+    languages = [{}, {"QueryLanguage": "JSONata"}, {"QueryLanguage": "JSONPath"}]
+    for state, whole, own in itertools.product([*same, *other], languages, languages):
+        definition = {**whole, "StartAt": "e", "States": {"e": {**state, **own}}}
+        for nested in [False, True]:
+            if nested:
+                holder = {
+                    "Type": "Parallel",
+                    "QueryLanguage": "JSONata",
+                    "Branches": [{k: definition[k] for k in ("StartAt", "States")}],
+                    "End": True,
+                }
+                definition = {**whole, "StartAt": "p", "States": {"p": holder}}
+            found = own.get("QueryLanguage", whole.get("QueryLanguage"))
+            if state in same or found == "JSONata":
+                testing.check(definition)
+            else:
+                with pytest.raises(testing.Unsupported, match="^e: .*JSONPath"):
+                    testing.check(definition)
+    for end in [
+        {"Type": "Succeed", "OutputPath": "$.a"},
+        {"Type": "Fail", "CausePath": "$.a"},
+    ]:
+        with pytest.raises(testing.Unsupported, match="e: the state is in JSONPath"):
+            testing.check({"StartAt": "e", "States": {"e": end}})
