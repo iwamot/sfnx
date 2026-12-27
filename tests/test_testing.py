@@ -1,5 +1,5 @@
 import re
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 
 import pytest
@@ -82,6 +82,82 @@ def test_the_functions_read_as_step_functions_reads_them(code, expected):
         asl.run(machine({"Type": "Succeed", "Output": "{% " + code + " %}"}), {})
         == expected
     )
+
+
+# What the built-in functions make of null, in Step Functions (measured), and
+# None where they fail the state. The null may be written, read from the input
+# or bound to a variable.
+READ_WITH_NULL: dict[str, object] = {
+    "$abs(NULL)": None,
+    "$ceil(NULL)": None,
+    "$floor(NULL)": None,
+    "$sqrt(NULL)": None,
+    "$round(NULL)": None,
+    "$round(1.5, NULL)": None,
+    "$power(NULL, 1)": None,
+    "$power(1, NULL)": None,
+    "$formatBase(NULL)": None,
+    "$formatBase(1, NULL)": None,
+    "$formatInteger(NULL, 'a')": None,
+    "$formatInteger(1, NULL)": None,
+    "$parseInteger(NULL, 'a')": None,
+    "$parseInteger('a', NULL)": None,
+    "$join(['a', 'b'], NULL)": None,
+    "$sift(NULL, function($v) { true })": None,
+    "$toMillis('2026-01-01T00:00:00Z', NULL)": None,
+    "$millis(NULL)": None,
+    "$sort([1, NULL])": None,
+    "$sort(['a', NULL])": None,
+    "$sort([NULL, NULL])": None,
+    "[NULL].$abs()": None,
+    "$map([NULL], $abs)": None,
+    "NULL ~> $abs": None,
+    "$count(NULL)": 1,
+    "$count([NULL])": 1,
+    "$reverse(NULL)": [None],
+    "$shuffle(NULL)": [None],
+    "$sort(NULL)": [None],
+    "$sort([NULL])": [None],
+    "$zip(NULL)": [[None]],
+    "$zip([1], NULL)": [[1, None]],
+    "$zip(NULL, [1])": [[None, 1]],
+    "$map(NULL, function($v) { 1 })": 1,
+    "$map(NULL, $count)": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "null", ["null", "$states.input.x", "($v := null; $v)", "$parse('null')"]
+)
+@pytest.mark.parametrize("code, expected", READ_WITH_NULL.items())
+def test_a_built_in_function_reads_null_as_step_functions_does(code, expected, null):
+    code = code.replace("NULL", null)
+    output = machine({"Type": "Succeed", "Output": "{% " + code + " %}"})
+    if expected is None:
+        with pytest.raises(asl.Failure) as failure:
+            asl.run(output, {"x": None})
+        assert failure.value.error == "States.QueryEvaluationError"
+    else:
+        assert asl.run(output, {"x": None}) == expected
+
+
+@pytest.mark.parametrize("function", ["$single", "$filter", "$reduce"])
+def test_null_is_the_one_item_given_back(function):
+    code = f"{function}(null, function($a, $b) {{ true }})"
+    assert testing.evaluate(code, {}, {}) is None
+
+
+def test_items_of_several_types_are_not_sorted_without_a_function():
+    items = {"1": 1, "2": 2, "'a'": "a", "'b'": "b", "true": True, "null": None}
+    for first, second in product(items, repeat=2):
+        given = [items[first], items[second]]
+        alike = {type(item) for item in given} in ({int}, {str})
+        code = f"$sort([{first}, {second}])"
+        if alike:
+            assert testing.evaluate(code, {}, {}) == sorted(given)
+        else:
+            with pytest.raises(asl.Failure):
+                testing.evaluate(code, {}, {})
 
 
 # $string as Step Functions writes JSON text (measured): a whole number in its
