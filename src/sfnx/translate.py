@@ -43,9 +43,8 @@ from sfnx.integrations import (
     HTTP_METHODS,
     Integration,
     ResourceError,
-    integration,
-    operation_resource,
 )
+from sfnx.integrations_service import integration, operation_resource
 from sfnx.jsontypes import (
     ARRAY,
     BOOLEAN,

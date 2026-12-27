@@ -7,8 +7,8 @@ from botocore.exceptions import DataNotFoundError
 from botocore.session import Session
 from footfault import Failure, Patch, Result, check, run
 
-from sfnx import integrations
-from sfnx.integrations import (
+from sfnx.integrations import SERVICES
+from sfnx.integrations_service import (
     integration,
     operation_resource,
     sdk_error,
@@ -16,6 +16,7 @@ from sfnx.integrations import (
     service_ids,
     service_model,
     services,
+    session,
 )
 
 FAILURES = [
@@ -29,7 +30,7 @@ NAMES = Patch(
 )
 MODELS = Patch(Session.get_service_model, failures=FAILURES)
 CACHES = [
-    integrations.session.cache_clear,
+    session.cache_clear,
     services.cache_clear,
     service_ids.cache_clear,
     integration.cache_clear,
@@ -65,7 +66,7 @@ def test_services_are_all_of_them_or_the_failure():
     right = {"dynamodb": "dynamodb", "sdb": "sdb", "emrcontainers": "emr-containers"}
     check(
         run(services, [NAMES], reset=CACHES),
-        it_is(right | integrations.SERVICES),
+        it_is(right | SERVICES),
         a_failure_is_not_kept(services),
     )
 
@@ -99,7 +100,7 @@ def test_a_service_model_is_none_only_for_a_service_that_is_not_there(service, n
 )
 def test_an_sdk_service_that_cannot_be_read_is_not_said_not_to_exist(service, name):
     check(
-        run(sdk_service, args=[service, "{}"], patches=[NAMES, MODELS], reset=CACHES),
+        run(sdk_service, args=[service], patches=[NAMES, MODELS], reset=CACHES),
         it_is(name, lambda model: model.service_name),
     )
 

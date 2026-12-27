@@ -10,6 +10,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal
 from itertools import combinations
 
@@ -560,15 +561,32 @@ def test_millis_are_the_time_they_count_in_the_timezone_given():
         assert "Argument 4 of" in rejects(from_millis, 0, "[H]", "+0900", wrong)
 
 
+def test_now_is_the_moment_written_as_from_millis_writes_it():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for days, hours, thousandths in itertools.product(
+        [0, 58, 364], [0, 9, 23], [0, 7, 999]
+    ):
+        moment = start + timedelta(days=days, hours=hours, milliseconds=thousandths)
+        count = round(moment.timestamp() * 1000)
+        assert testing.moment_text(moment) == testing.from_millis(count)
+        assert testing.moment_text(moment, None) == testing.from_millis(count)
+        for args in [["[H01]:[m01]"], ["[D]", "+0900"], ["[H01]", "utc"]]:
+            found = testing.moment_text(moment, *args)
+            assert found == testing.from_millis(count, *args)
+    for wrong in [*WRONG, 1]:
+        assert "Argument 1 of" in rejects(testing.moment_text, start, wrong)
+        assert "Argument 3 of" in rejects(testing.moment_text, start, "[H]", "", wrong)
+
+
 def test_a_seed_gives_one_number_from_0_to_1():
     seeds = [0, 77, -1, 1.5, 1e300, 5e-324]
-    numbers = [testing.random_number(seed) for seed in seeds]
+    numbers = [testing.seeded_number(seed) for seed in seeds]
     assert [testing.random_number(seed) for seed in seeds] == numbers
     assert len(set(numbers)) == len(seeds)
     assert all(0 <= number < 1 for number in numbers)
-    assert testing.random_number(77.0) == testing.random_number(77)
+    assert testing.seeded_number(77.0) == testing.seeded_number(77)
     for wrong in [*WRONG, "seed"]:
-        assert "Argument 1 of" in rejects(testing.random_number, wrong)
+        assert "Argument 1 of" in rejects(testing.seeded_number, wrong)
         assert "Argument 2 of" in rejects(testing.random_number, 77, wrong)
 
 

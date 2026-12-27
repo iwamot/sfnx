@@ -1,13 +1,13 @@
 """Compile the state machines of a Python file."""
 
 import argparse
-import json
 import sys
-from pathlib import Path
 
 from sfnx import __version__, placeholders
-from sfnx.compiler import definitions, read
+from sfnx.cli_logic import outputs
+from sfnx.compiler import definitions
 from sfnx.diagnostics import CompileError
+from sfnx.source_service import read_source
 
 INSTRUCTIONS = """\
 To write an AWS Step Functions state machine, write it in Python with `sfnx` instead of writing Amazon States Language by hand. Mark the entry function with `@state_machine` (`from sfnx import aws, state_machine`): its parameter is the execution input and its return value the output. Call AWS with `aws.sdk.<service>.<operation>(...)` for an SDK integration or `aws.optimized.<service>.<operation>(...)` for an optimized one, the service as its integration ARN names it, the operation in snake_case and the API parameters in PascalCase, such as `aws.optimized.lambda_.invoke(FunctionName="charge", Payload=input)`, and use `if`, `for`, `while` and `try` for the flow. Annotate a value where its type decides the operator: `total: float = input["total"]`. Write a transform sfnx has no spelling for as `jsonata("<expression>", name=value)`. After each edit run `sfnx compile app.py`: exit 0 prints the definition on stdout, and exit 1 prints `app.py:<line>:<column>: <problem>; <what to write instead>` on stderr. A file with several state machines needs `sfnx compile app.py -o out/`, which writes `out/<function>.asl.json`.\
@@ -92,12 +92,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "placeholders":
             used = placeholders.placeholders(
-                definitions(read(args.source), args.source, False)
+                definitions(read_source(args.source), args.source, False)
             )
             render = placeholders.envsubst if args.envsubst else placeholders.table
             print(render(used), end="")
             return 0
-        found = definitions(read(args.source), args.source, args.source_locations)
+        found = definitions(
+            read_source(args.source), args.source, args.source_locations
+        )
         return write(args.source, found, args.output)
     except CompileError as exc:
         print(str(exc), file=sys.stderr)
@@ -117,28 +119,13 @@ def main(argv: list[str] | None = None) -> int:
 def write(
     path: str, definitions: dict[str, dict[str, object]], output: str | None
 ) -> int:
-    if output is None or output.lower().endswith(".json"):
-        if len(definitions) != 1:
-            raise ValueError(
-                f"{path} defines {len(definitions)} state machines "
-                f"({', '.join(definitions)}); pass -o out/ to write one file each"
-            )
-        text = document(next(iter(definitions.values())))
-        if output is None:
+    """Write the definitions of a source, to the standard output where no
+    output is given."""
+    for target, text in outputs(path, definitions, output):
+        if target is None:
             sys.stdout.buffer.write(text)
             sys.stdout.flush()
         else:
-            Path(output).parent.mkdir(parents=True, exist_ok=True)
-            Path(output).write_bytes(text)
-        return 0
-    target = Path(output)
-    target.mkdir(parents=True, exist_ok=True)
-    for name, definition in definitions.items():
-        (target / f"{name}.asl.json").write_bytes(document(definition))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(text)
     return 0
-
-
-def document(definition: dict[str, object]) -> bytes:
-    """A definition as UTF-8 JSON, with its text as written rather than
-    escaped."""
-    return (json.dumps(definition, indent=2, ensure_ascii=False) + "\n").encode()

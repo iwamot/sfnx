@@ -11,7 +11,6 @@ import symtable
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from importlib.util import decode_source
 from pathlib import Path
 from types import FunctionType
 from typing import Literal, TypeGuard
@@ -71,13 +70,13 @@ from sfnx.legality import (
     failure_kept,
     fields_of,
     read_at_most_once,
-    refused,
     resolve_reads,
     retries_evaluation,
     takes_evaluation,
 )
 from sfnx.locations import PREFIX, Locations, Origin
 from sfnx.module import Module, holds, module, qualified
+from sfnx.source_service import read_source
 from sfnx.syntax import (
     Place,
     Strictness,
@@ -3879,20 +3878,11 @@ def fold_into_catching_tasks(
                 or (kind == "Succeed" and fields == {"Output"})
             ):
                 continue
-            codes = expressions_in({k: v for k, v in following.items() if k != "Next"})
-            if refused(context_invariant(codes, Differs.STATES), where):
+            moved = read_after_a_call(task, following)
+            if isinstance(moved, Reject):
+                refused(moved, where)
                 continue
-            own = task.get("Assign", {})
-            assert isinstance(own, dict)
-            values = resolve_reads(own, codes, where)
-            if values is None or refused(captures(following, values), where):
-                continue
-            # The state's Assign still evaluates what the Pass does not
-            # assign again.
-            kept = set(values) - set(assigns(following))
-            if refused(evaluated_once(values, codes, kept), where):
-                continue
-            exposed = assigned_before_failures(own, following)
+            exposed = assigned_before_failures(assigns(task), following)
             if refused(
                 Reject.EXPOSES_PARTIAL_ASSIGN
                 if not safe and caught_reads(task, live_reads(states)) & exposed
@@ -3900,14 +3890,8 @@ def fold_into_catching_tasks(
                 where,
             ):
                 continue
-            moved = {
-                key: value if key == "Comment" else read_through(value, values)
-                for key, value in following.items()
-            }
             if kind == "Pass":
-                assign = moved["Assign"]
-                assert isinstance(assign, dict)
-                assign_before(task, "Next", then(own, assign))
+                assign_before(task, "Next", then(assigns(task), assigns(moved)))
                 task["Next"] = moved["Next"]
             else:
                 del task["Next"]
@@ -3920,6 +3904,29 @@ def fold_into_catching_tasks(
                 del states[after]
             folded = True
             break
+
+
+def read_after_a_call(
+    task: dict[str, object], following: dict[str, object]
+) -> dict[str, object] | Reject:
+    """The Pass or the Succeed after a Task, a Parallel or a Map as the state
+    itself would evaluate it, with what the state assigns read as the
+    expressions it assigns."""
+    codes = expressions_in({k: v for k, v in following.items() if k != "Next"})
+    if (reason := context_invariant(codes, Differs.STATES)) is not None:
+        return reason
+    values = resolve_reads(assigns(task), codes)
+    if isinstance(values, Reject):
+        return values
+    # The state's Assign still evaluates what the Pass does not assign again.
+    kept = set(values) - set(assigns(following))
+    reason = captures(following, values) or evaluated_once(values, codes, kept)
+    if reason is not None:
+        return reason
+    return {
+        key: value if key == "Comment" else read_through(value, values)
+        for key, value in following.items()
+    }
 
 
 def assigned_before_failures(
@@ -4288,8 +4295,14 @@ def thread_choices(
     # transition moves.
     moved = True
     while moved:
-        moved = decide_start(definition)
-        drop_unreachable(definition)
+        decided_start = start_decided(definition)
+        moved = decided_start is not None
+        if decided_start is not None:
+            definition.update(decided_start)
+            states = definition["States"]
+            assert isinstance(states, dict)
+        for name in unreachable(definition):
+            del states[name]
         arriving = known_values(definition)
         for name, state in list(states.items()):
             for holder, key, known in exits(state, arriving[name]):
@@ -4342,9 +4355,11 @@ def thread_choices(
                         # them changes on each.
                         if rounds is None or target in passed:
                             break
-                        assign = read_into_transition(assign, current)
-                        if assign is None:
+                        read = read_into_transition(assign, current)
+                        if isinstance(read, Reject):
+                            refused(read, "read_into_transition")
                             break
+                        assign = read
                         passed.add(target)
                     if assign:
                         taken.update(assign)
@@ -4372,23 +4387,22 @@ def thread_choices(
 
 def read_into_transition(
     assign: dict[str, object], current: dict[str, object]
-) -> dict[str, object] | None:
+) -> dict[str, object] | Reject:
     """An Assign that reads what a transition assigns, as that transition's
     Assign reads it: each such name as the expression it is assigned, as
-    way_assign reads them, or None where one cannot be read so."""
-    where = "read_into_transition"
+    way_assign reads them. Refused where one cannot be read so."""
     codes = expressions_in(assign)
-    values = resolve_reads(current, codes, where)
+    values = resolve_reads(current, codes)
+    if isinstance(values, Reject):
+        return values
     # What the values read of $states they read alike: the new Assign goes in
     # the transition's, which evaluates them now. What assign itself reads
     # of $states thread_choices has weighed.
-    if (
-        values is None
-        # The transition still evaluates what assign does not assign again.
-        or refused(evaluated_once(values, codes, set(values) - set(assign)), where)
-        or refused(captures({"Assign": assign}, values), where)
-    ):
-        return None
+    # The transition still evaluates what assign does not assign again.
+    kept = set(values) - set(assign)
+    reason = evaluated_once(values, codes, kept) or captures({"Assign": assign}, values)
+    if reason is not None:
+        return reason
     return {k: written_sum(read_through(v, values)) for k, v in assign.items()}
 
 
@@ -4547,15 +4561,14 @@ def drop_dead_assignments(definition: dict[str, object]) -> None:
             break
 
 
-def drop_unreachable(definition: dict[str, object]) -> None:
-    """Remove the states no transition leads to any more."""
+def unreachable(definition: dict[str, object]) -> list[str]:
+    """The states no transition leads to any more."""
     states = definition["States"]
     assert isinstance(states, dict)
     start = definition["StartAt"]
     assert isinstance(start, str)
     reachable = reached(states, [start])
-    for name in [n for n in states if n not in reachable]:
-        del states[name]
+    return [name for name in states if name not in reachable]
 
 
 def known_values(definition: dict[str, object]) -> dict[str, Known]:
@@ -4622,13 +4635,14 @@ def assigned(known: Known, assign: object) -> Known:
     return result
 
 
-def decide_start(definition: dict[str, object]) -> bool:
-    """Whether the Choice that starts a definition, which nothing leads back
-    to, is decided by tests that read no variable, as written_test says,
-    such as fold_start leaves one that reads a value written in the source,
-    and became a Pass under its name with the Assign of the rule it takes,
-    or its own for its Default, leading where that goes, or, with nothing to
-    assign, gave its place as the start to that. The start is a way into the
+def start_decided(definition: dict[str, object]) -> dict[str, object] | None:
+    """The definition without the Choice that starts it, where nothing leads
+    back to that and tests that read no variable decide it, as written_test
+    says, such as fold_start leaves one that reads a value written in the
+    source; None for any other. The Choice becomes a Pass under its name with
+    the Assign of the rule it takes, or its own for its Default, leading where
+    that goes, or, with nothing to assign, gives its place as the start to
+    that. The start is a way into the
     Choice that assigns nothing: the Pass is entered as the Choice was, with
     the same input and name, and a test written out whole neither fails nor
     is undefined."""
@@ -4637,14 +4651,14 @@ def decide_start(definition: dict[str, object]) -> bool:
     assert isinstance(states, dict) and isinstance(start, str)
     choice = states[start]
     if choice["Type"] != "Choice" or NAMED in choice or start in leading(states):
-        return False
+        return None
     rules = choice["Choices"]
     assert isinstance(rules, list)
     taken, target = choice, choice["Default"]
     for rule in rules:
         value = written_test(rule["Condition"])
         if value is None:
-            return False
+            return None
         if value:
             taken, target = rule, rule["Next"]
             break
@@ -4655,11 +4669,10 @@ def decide_start(definition: dict[str, object]) -> bool:
     # execution. Where take_in_choices takes none, the decided Choice stays,
     # as before.
     if states[target]["Type"] == "Choice":
-        return False
+        return None
     if not assigns(taken):
         # Nothing to assign: the definition starts where the Choice leads.
-        definition["StartAt"] = target
-        return True
+        return {**definition, "StartAt": target}
     decided: dict[str, object] = {"Type": "Pass"}
     comment = (
         choice.get("Comment")
@@ -4670,8 +4683,7 @@ def decide_start(definition: dict[str, object]) -> bool:
         decided["Comment"] = comment
     decided["Assign"] = assigns(taken)
     decided["Next"] = target
-    states[start] = decided
-    return True
+    return {**definition, "States": {**states, start: decided}}
 
 
 def written_test(condition: object) -> bool | None:
@@ -4858,7 +4870,8 @@ def take_in_choices(
                 values = rule.get("Assign", {})
                 assert isinstance(values, dict)
                 read = read_as_values(second, values)
-                if read is None:
+                if isinstance(read, Reject):
+                    refused(read, "take_in_choices")
                     continue
                 later_rules, later_default, own = read
                 # Put the exit before the continuation: a last rule `a > 0`
@@ -4962,7 +4975,8 @@ def take_in_choices(
                 break
             if taken:
                 break
-        drop_unreachable(definition)
+        for name in unreachable(definition):
+            del states[name]
 
 
 def then(first: dict[str, object], second: dict[str, object]) -> dict[str, object]:
@@ -5012,23 +5026,20 @@ def commented_with(
 
 def read_as_values(
     choice: dict[str, object], values: dict[str, object]
-) -> tuple[list[dict[str, object]], str, dict[str, object]] | None:
+) -> tuple[list[dict[str, object]], str, dict[str, object]] | Reject:
     """A Choice's rules, Default and own Assign, reading the variables values
-    assigns as the expressions they take, or None where that is not how the
+    assigns as the expressions they take. Refused where that is not how the
     Choice would read them."""
     codes = expressions_in(choice)
     reads = {read for code in codes for read in names_read(code)}
     used = {n: template_code(v) for n, v in values.items() if n in reads}
-    where = "take_in_choices"
-    if (
-        refused(context_invariant(codes, Differs.STATE), where)
-        or refused(evaluated_on_each_way(choice, values, used), where)
-        or refused(
-            captures(choice, {n: expression(code) for n, code in used.items()}),
-            where,
-        )
-    ):
-        return None
+    reason = (
+        context_invariant(codes, Differs.STATE)
+        or evaluated_on_each_way(choice, values, used)
+        or captures(choice, {n: expression(code) for n, code in used.items()})
+    )
+    if reason is not None:
+        return reason
     pattern = re.compile(r"\$(" + "|".join(map(re.escape, used)) + r")(?!\w)")
 
     read = [as_expr(values[n]) for n in used]
@@ -5189,6 +5200,44 @@ def fold_start(
     Python assigned before a statement that may fail. The Pass is the start
     state as it is when the pass runs, whatever the passes before put in it,
     where nothing leads back to it, as a loop would."""
+    found = start_values(definition)
+    if not isinstance(found, tuple):
+        refused(found, "fold_start")
+        return
+    values, kept = found
+    states = definition["States"]
+    start = definition["StartAt"]
+    assert isinstance(states, dict) and isinstance(start, str)
+    opening = states[start]
+    following = opening["Next"]
+    state = states[following]
+    for key, field_value in list(state.items()):
+        if key != "Comment":
+            state[key] = read_through(field_value, values)
+    narrow(enclosing, states, following, start)
+    # The substitution wrote the rules and the catchers anew.
+    for i, holder in enumerate(holders_of(state)):
+        own = assigns(holder)
+        taken = {k: v for k, v in assigns(opening).items() if i in kept[k]}
+        if not (taken or own):
+            continue
+        holder["Assign"] = then(taken, own)
+        # Each holder describes the assignments, as a Pass would.
+        comment = joined_comments(opening.get("Comment"), holder.get("Comment"))
+        if comment is not None:
+            holder["Comment"] = comment
+    del states[start]
+    definition["StartAt"] = following
+
+
+def start_values(
+    definition: dict[str, object],
+) -> tuple[dict[str, Expr], dict[str, list[int]]] | Reject | None:
+    """What the Pass that starts a definition assigns, where the state after
+    it can take it as fold_start says: each value as the expression to read in
+    place of its variable, and which of the parts holders_of gives assign it.
+    Refused where a check of sfnx.legality finds that the state cannot, and
+    None where the start is no such Pass, or the states do not allow it."""
     states = definition["States"]
     start = definition["StartAt"]
     assert isinstance(states, dict) and isinstance(start, str)
@@ -5198,23 +5247,23 @@ def fold_start(
         or set(opening) - {"Type", "Comment", "Assign", "Next"}
         or start in leading(states)
     ):
-        return
+        return None
     assign = assigns(opening)
     if not assign or not all(
         isinstance(v, Expr) or written(v) for v in assign.values()
     ):
-        return
+        return None
     values = {
         name: v if isinstance(v, Expr) else written_value(v)
         for name, v in assign.items()
     }
     # A value that reads what is not written out, or the State of the
     # context, which names the state it is read in, keeps the Pass.
-    where = "fold_start"
-    if any(v.sensitivity.dependencies_unknown for v in values.values()) or refused(
-        context_invariant([v.code for v in values.values()], Differs.CONTEXT), where
-    ):
-        return
+    if any(v.sensitivity.dependencies_unknown for v in values.values()):
+        return None
+    reason = context_invariant([v.code for v in values.values()], Differs.CONTEXT)
+    if reason is not None:
+        return reason
     following = opening["Next"]
     state = states[following]
     kind = state["Type"]
@@ -5239,15 +5288,12 @@ def fold_start(
         ]
         for name, v in values.items()
     }
-    if not (
-        kind in {"Choice", "Wait"}
-        or (
-            kind == "Task"
-            and not refused(failure_escapes(state, list(values.values())), where)
-        )
-        or (kind in {"Succeed", "Fail", "Parallel", "Map"} and certain)
-    ):
-        return
+    if kind == "Task":
+        reason = failure_escapes(state, list(values.values()))
+        if reason is not None:
+            return reason
+    elif not (kind in {"Choice", "Wait"} or (kind != "Pass" and certain)):
+        return None
     inner = [state.get("Branches", []), state.get("ItemProcessor", {})]
     if any(
         mentions(code, name)
@@ -5255,10 +5301,12 @@ def fold_start(
         if not written(value.template)
         for code in expressions_in(inner)
     ):
-        return
+        return None
     others = [name for name in leading(states).get(following, []) if name != start]
-    if others or refused(captures(state, values), where):
-        return
+    if others:
+        return None
+    if (reason := captures(state, values)) is not None:
+        return reason
     # The Pass is right before the state, so the state's fields before its
     # call or wait have none between them and the Pass.
     reads = [Read(f.code, f.before_effect, f.repeated) for f in fields_of(state)]
@@ -5266,26 +5314,10 @@ def fold_start(
         # Each holder that takes it evaluates it on its way out, the Choice's
         # where the Choice is, and the others' after the call or the wait.
         taking = [Read(f"${name}", kind == "Choice") for _ in kept[name]]
-        if refused(evaluated_as_before(value, name, reads + taking), where):
-            return
-    for key, field_value in list(state.items()):
-        if key != "Comment":
-            state[key] = read_through(field_value, values)
-    narrow(enclosing, states, following, start)
-    # The substitution wrote the rules and the catchers anew.
-    for i, holder in enumerate(holders_of(state)):
-        own = holder.get("Assign", {})
-        assert isinstance(own, dict)
-        taken = {k: v for k, v in assign.items() if i in kept[k]}
-        if not (taken or own):
-            continue
-        holder["Assign"] = then(taken, own)
-        # Each holder describes the assignments, as a Pass would.
-        comment = joined_comments(opening.get("Comment"), holder.get("Comment"))
-        if comment is not None:
-            holder["Comment"] = comment
-    del states[start]
-    definition["StartAt"] = following
+        reason = evaluated_as_before(value, name, reads + taking)
+        if reason is not None:
+            return reason
+    return values, kept
 
 
 def read_after(
@@ -5341,8 +5373,21 @@ def share_states(
     whose spans the one kept takes, so the option changes no state."""
     states = definition["States"]
     assert isinstance(states, dict)
-    while shared := same_states(states):
+    while shared := same_states(
+        {
+            name: state
+            for name, state in states.items()
+            if not refused(
+                context_invariant(expressions_in(state), Differs.NAME), "share_states"
+            )
+        }
+    ):
         for name, kept in shared.items():
+            comment = shared_comment(
+                states[kept].get("Comment"), states[name].get("Comment")
+            )
+            if comment is not None:
+                states[kept]["Comment"] = comment
             read_both(states[kept], states[name])
             narrow(enclosing, states, kept, name)
             del states[name]
@@ -5426,10 +5471,12 @@ def spread_passes(
             merged = [
                 way_assign(holder, owner, assign, codes) for holder, _, owner, _ in ways
             ]
-            if not ways or any(m is None for m in merged):
+            held = [m for m in merged if isinstance(m, dict)]
+            for m in merged:
+                refused(m if isinstance(m, Reject) else None, "spread_passes")
+            if not ways or len(held) < len(merged):
                 continue
-            for (holder, key, _, owner_name), values in zip(ways, merged, strict=True):
-                assert values is not None
+            for (holder, key, _, owner_name), values in zip(ways, held, strict=True):
                 narrow(enclosing, states, owner_name, name)
                 assign_before(holder, key, values)
                 holder[key] = state["Next"]
@@ -5463,22 +5510,20 @@ def way_assign(
     owner: dict[str, object],
     assign: dict[str, object],
     codes: list[str],
-) -> dict[str, object] | None:
+) -> dict[str, object] | Reject | None:
     """The Assign of a way into a Pass with the Pass's assignments in it, as
-    spread_passes says, or None where the way cannot hold them."""
+    spread_passes says. Refused where a check finds that the way cannot hold
+    them, and None where a value it assigns again may be undefined."""
     # Only a Pass, a Wait, a Choice, a Task, a Parallel or a Map has a Next;
     # of them, only the last three may have a Catch or a retrier.
-    where = "spread_passes"
-    if (
-        holder is owner
-        and owner["Type"] in {"Task", "Parallel", "Map"}
-        and refused(failure_escapes(owner, assign), where)
-    ):
-        return None
+    if holder is owner and owner["Type"] in {"Task", "Parallel", "Map"}:
+        reason = failure_escapes(owner, assign)
+        if reason is not None:
+            return reason
     own = assigns(holder)
-    read = resolve_reads(own, codes, where)
-    if read is None:
-        return None
+    read = resolve_reads(own, codes)
+    if isinstance(read, Reject):
+        return read
     # A name both assign drops the way's value, which the Pass's new value
     # evaluates in its place where it reads it: one that may be undefined
     # could pass there through a test such as $type() where the way's
@@ -5488,12 +5533,12 @@ def way_assign(
     # The way still evaluates what the Pass does not assign again. What its
     # values read of $states they read alike, as the Pass's assignments go
     # in the way's own Assign, which evaluates them now; what the Pass reads
-    # of $states spread_passes has weighed.
-    if refused(evaluated_once(read, codes, set(read) - set(assign)), where):
-        return None
-    # A string that spells a name, or a binding of one, keeps the Pass.
-    if refused(captures({"Assign": assign}, read), where):
-        return None
+    # of $states spread_passes has weighed. A string that spells a name, or a
+    # binding of one, keeps the Pass.
+    kept = set(read) - set(assign)
+    reason = evaluated_once(read, codes, kept) or captures({"Assign": assign}, read)
+    if reason is not None:
+        return reason
     moved = {k: written_sum(read_through(v, read)) for k, v in assign.items()}
     return then(own, moved)
 
@@ -5515,11 +5560,11 @@ def written_sum(template: object) -> object:
     return in_place_of(template, binary(left, found[2], right, ADD, of(NUMBER)))
 
 
-def read_what_it_assigns(
+def ends_as_it_returns(
     state: dict[str, object], output: object, codes: list[str]
-) -> object | None:
-    """The Output of a return for a Task, a Parallel or a Map to end with,
-    or None where it cannot: only where a failure of its Output ends the
+) -> Reject | None:
+    """Whether a Task, a Parallel or a Map may end with the Output of a
+    return: only where a failure of its Output ends the
     execution, as the Succeed's would, and where the return reads nothing
     of $states, which is the Succeed's own there, nor $eval, which a
     jsonata() expression may read in ways not known here. The Output is
@@ -5529,22 +5574,19 @@ def read_what_it_assigns(
     or a retrier too: a variable the state assigns reads the expression its
     Assign evaluates alike, so the Output fails only where the Assign does,
     which the Catch or the retrier takes as it would without the Output."""
-    where = "end_before_returns"
-    if (
-        refused(failure_escapes(state, output), where)
-        or refused(dependencies_known(codes), where)
-        or refused(context_invariant(codes, Differs.STATES), where)
-    ):
-        return None
-    return read_assigned(state, output, codes)
+    return (
+        failure_escapes(state, output)
+        or dependencies_known(codes)
+        or context_invariant(codes, Differs.STATES)
+    )
 
 
 def read_assigned(
     state: dict[str, object], output: object, codes: list[str]
-) -> object | None:
+) -> object | Reject:
     """An Output with what the state assigns read as the expressions it
     assigns, as the Output is evaluated with the values from before the
-    state, or None where one cannot be read so: a value that is no one
+    state. Refused where one cannot be read so: a value that is no one
     expression, one that reads the time, a random value or $eval, which the
     Output would evaluate again, or a name the Output binds itself. The
     state's Assign stays, as Python evaluates what the return does not
@@ -5552,16 +5594,15 @@ def read_assigned(
     the Output reads in its place, so a value that fails or is undefined
     fails in the Assign, where Python fails, even where the Output would
     drop it."""
-    where = "read_assigned"
-    values = resolve_reads(assigns(state), codes, where)
+    values = resolve_reads(assigns(state), codes)
+    if isinstance(values, Reject):
+        return values
     # What the state's own Assign reads of $states the Output reads alike,
     # and the Assign stays.
-    if (
-        values is None
-        or refused(evaluated_once(values, codes, set(values)), where)
-        or refused(captures({"Output": output}, values), where)
-    ):
-        return None
+    kept = set(values)
+    reason = evaluated_once(values, codes, kept) or captures({"Output": output}, values)
+    if reason is not None:
+        return reason
     return read_through(output, values)
 
 
@@ -5689,41 +5730,10 @@ def return_in_place_of_passes(definition: dict[str, object]) -> None:
             # in, though the Pass may go into it where it is the only way.
             if NAMED in ending and led[after] != [name]:
                 continue
-            output = ending["Output"]
-            code = as_expr(output).code
-            where = "return_in_place_of_passes"
-            if refused(context_invariant([code], Differs.STATE), where):
+            succeed = returned(state, ending)
+            if isinstance(succeed, Reject):
+                refused(succeed, "return_in_place_of_passes")
                 continue
-            values = resolve_reads(assigns(state), None, where)
-            # The Output is evaluated where the Pass would be, with no call
-            # or wait between them.
-            reads = [Read(c, same_interval=True) for c in expressions_in(output)]
-            if (
-                values is None
-                or any(
-                    refused(evaluated_as_before(v, n, reads), where)
-                    for n, v in values.items()
-                )
-                or refused(
-                    context_invariant(
-                        [v.code for v in values.values()], Differs.CONTEXT
-                    ),
-                    where,
-                )
-            ):
-                continue
-            if refused(failure_kept(code, values), where):
-                continue
-            used = {n: v for n, v in values.items() if n in names_read(code)}
-            if refused(captures(ending, used), where):
-                continue
-            succeed: dict[str, object] = {"Type": "Succeed"}
-            comment = joined_comments(state.get("Comment"), ending.get("Comment"))
-            if comment is not None:
-                succeed["Comment"] = comment
-            succeed["Output"] = read_through(output, used)
-            if NAMED in ending:
-                succeed[NAMED] = ending[NAMED]
             if led[after] == [name]:
                 states[after] = succeed
                 redirect(states, {name: after})
@@ -5736,6 +5746,44 @@ def return_in_place_of_passes(definition: dict[str, object]) -> None:
             break
 
 
+def returned(
+    state: dict[str, object], ending: dict[str, object]
+) -> dict[str, object] | Reject:
+    """The Succeed that does what a Pass and the Succeed after it do, as
+    return_in_place_of_passes says."""
+    output = ending["Output"]
+    code = as_expr(output).code
+    reason = context_invariant([code], Differs.STATE)
+    if reason is not None:
+        return reason
+    values = resolve_reads(assigns(state), None)
+    if isinstance(values, Reject):
+        return values
+    # The Output is evaluated where the Pass would be, with no call or wait
+    # between them.
+    reads = [Read(c, same_interval=True) for c in expressions_in(output)]
+    for name, value in values.items():
+        reason = evaluated_as_before(value, name, reads)
+        if reason is not None:
+            return reason
+    used = {n: v for n, v in values.items() if n in names_read(code)}
+    reason = (
+        context_invariant([v.code for v in values.values()], Differs.CONTEXT)
+        or failure_kept(code, values)
+        or captures(ending, used)
+    )
+    if reason is not None:
+        return reason
+    succeed: dict[str, object] = {"Type": "Succeed"}
+    comment = joined_comments(state.get("Comment"), ending.get("Comment"))
+    if comment is not None:
+        succeed["Comment"] = comment
+    succeed["Output"] = read_through(output, used)
+    if NAMED in ending:
+        succeed[NAMED] = ending[NAMED]
+    return succeed
+
+
 def end_before_returns(definition: dict[str, object]) -> None:
     """A Task, a Parallel or a Map that goes on to a Succeed ends the machine
     or the branch itself, with the Succeed's Output as its own, as it does
@@ -5743,7 +5791,7 @@ def end_before_returns(definition: dict[str, object]) -> None:
     to it, such as a catcher or a Choice's Default after a try or an if, and
     goes when none is left. An Output written in the source has no
     expression, so it cannot fail where the Succeed would not; one with
-    expressions goes as read_what_it_assigns says. A Wait takes any Output
+    expressions goes as ends_as_it_returns says. A Wait takes any Output
     so, as it evaluates it when the wait is over (measured), where the
     Succeed would, and has no Catch, unless the Output reads the State of
     the context, which names the state it is read in. It reads what the
@@ -5764,16 +5812,18 @@ def end_before_returns(definition: dict[str, object]) -> None:
             continue
         codes = expressions_in({"Output": after["Output"]})
         output: object = after["Output"]
-        if state["Type"] != "Wait":
-            if codes:
-                output = read_what_it_assigns(state, output, codes)
-                if output is None:
-                    continue
-        elif refused(context_invariant(codes, Differs.STATE), "end_before_returns"):
-            continue
-        else:
+        waits = state["Type"] == "Wait"
+        if waits or codes:
+            reason = (
+                context_invariant(codes, Differs.STATE)
+                if waits
+                else ends_as_it_returns(state, output, codes)
+            )
+            if refused(reason, "end_before_returns"):
+                continue
             output = read_assigned(state, output, codes)
-            if output is None:
+            if isinstance(output, Reject):
+                refused(output, "read_assigned")
                 continue
         del state["Next"]
         state["Output"] = output
@@ -5788,36 +5838,29 @@ def end_before_returns(definition: dict[str, object]) -> None:
 
 
 def same_states(states: dict[str, dict[str, object]]) -> dict[str, str]:
-    """Each state that is the same as one before it, and that one, whose
-    Comment takes the spans of both."""
+    """Each state that is the same as one before it, and that one, past the
+    line that says where each comes from. The states are those that do not
+    read their own name."""
     kept: dict[str, str] = {}
     shared: dict[str, str] = {}
     for name, state in states.items():
-        own, located = split_comment(state.get("Comment"))
+        own, _ = split_comment(state.get("Comment"))
         key = json.dumps(
             {**{k: v for k, v in state.items() if k != "Comment"}, "Comment": own},
             sort_keys=True,
             default=template_of,
         )
-        if refused(
-            context_invariant(expressions_in(state), Differs.NAME), "share_states"
-        ):
-            continue
         if key not in kept:
             kept[key] = name
             continue
         shared[name] = kept[key]
-        if located is not None:
-            first = states[kept[key]]
-            _, line = split_comment(first.get("Comment"))
-            assert line is not None
-            joined = json.loads(line.removeprefix(PREFIX))
-            spans = json.loads(located.removeprefix(PREFIX))["spans"]
-            joined["spans"] += [s for s in spans if s not in joined["spans"]]
-            text = [own] if own else []
-            located_line = PREFIX + json.dumps(joined, ensure_ascii=False)
-            first["Comment"] = "\n".join([*text, located_line])
     return shared
+
+
+def shared_comment(first: object, second: object) -> str | None:
+    """The Comment of a state that takes the place of another with the same
+    text: that text once, and one location line holding the spans of both."""
+    return joined_comments(first, split_comment(second)[1])
 
 
 def joined_comments(first: object, second: object) -> str | None:
@@ -6233,6 +6276,20 @@ def miscaught(
 PASSES = logging.getLogger("sfnx.passes")
 
 
+# Each refusal, at DEBUG, for whoever follows why a pass left a state where it
+# is: logging.getLogger("sfnx.legality").
+LEGALITY = logging.getLogger("sfnx.legality")
+
+
+def refused(reason: Reject | None, where: str) -> bool:
+    """Whether a check of sfnx.legality refused, noting its reason where DEBUG
+    is on."""
+    if reason is None:
+        return False
+    LEGALITY.debug("%s: %s (%s)", where, reason.name, reason.kind)
+    return True
+
+
 def traced(step: FunctionType, definition: dict[str, object], *args: object) -> None:
     """Run a pass over a definition, logging the states it changed where
     DEBUG is on for sfnx.passes, after the start it moved, as a pass that
@@ -6447,7 +6504,7 @@ def compile_file(path: str | Path) -> dict[str, dict[str, object]]:
     """A source file, decoded as Python decodes it: UTF-8 unless the file
     declares its encoding. Python rejects a file it cannot decode as a syntax
     error, and so does the compiler."""
-    return compile_source(read(path), str(path))
+    return compile_source(read_source(path), str(path))
 
 
 def definitions(
@@ -6488,21 +6545,3 @@ def definitions(
         ) from exc
     except CompileError as exc:
         raise exc.located(source, filename) from None
-
-
-def read(path: str | Path) -> str:
-    """A source file as text, or the error Python would give for its bytes."""
-    data = Path(path).read_bytes()
-    advice = (
-        "save the file as UTF-8, or declare its encoding: # -*- coding: latin-1 -*-"
-    )
-    try:
-        return decode_source(data)
-    except SyntaxError as exc:
-        raise CompileError(f"{exc.msg}; {advice}", filename=str(path)) from None
-    except UnicodeDecodeError as exc:
-        raise CompileError(
-            f"the bytes are not {exc.encoding}: {exc.reason}; {advice}",
-            line=data.count(b"\n", 0, exc.start) + 1,
-            filename=str(path),
-        ) from None

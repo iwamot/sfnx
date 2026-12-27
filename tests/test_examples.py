@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from sfnx.cli import document
+from sfnx.cli_logic import document
 from sfnx.compiler import compile_file, definitions
 from tests import asl
 
