@@ -24,6 +24,8 @@ from jsonata.functions import Functions
 from jsonata.parser import Parser
 from jsonata.utils import Utils
 
+from sfnx.syntax import readable
+
 EXCEEDED = "The specified tolerated failure threshold was exceeded"
 MAP_RUN = "arn:aws:states:us-east-1:123456789012:mapRun:machine"
 # The ends of a Resource whose Task has a token in the Context Object; a
@@ -447,8 +449,8 @@ def check_expressions(where: str, template: object, allowed: frozenset[str]) -> 
             check_expressions(where, value, allowed)
     elif (code := expression(template)) is not None:
         try:
-            parsed = jsonata.Jsonata(code).ast
-        except jsonata.JException as exc:
+            parsed = jsonata.Jsonata(readable(code)).ast
+        except (jsonata.JException, IndexError) as exc:
             raise InvalidDefinition(
                 f"{where}: {code.strip()} does not parse: {exc}"
             ) from exc
@@ -495,7 +497,7 @@ def expression(template: object) -> str | None:
 def evaluate(code: str, variables: Mapping[str, object], states: object) -> object:
     """jsonata-python reads a Python None as undefined, so JSON null goes in as
     its null value, and an undefined result fails as it does in Step Functions."""
-    expression = jsonata.Jsonata(code)
+    expression = jsonata.Jsonata(readable(code))
     expression.set_output_convert_nulls(False)
     # The functions Step Functions adds to JSONata.
     expression.register_lambda("parse", parse)
