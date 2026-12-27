@@ -43,6 +43,9 @@ Issues = "https://github.com/iwamot/sfnx/issues"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
+    # Runs on Python 3.12 and later; tests/conftest.py leaves out the tests that
+    # use it on 3.11.
+    "footfault==0.18.0; python_version >= '3.12'",
     "hypothesis==6.179.0",
     "jsonata-python==0.7.2",
     "pip-licenses==6.0.2",
@@ -76,6 +79,8 @@ exclude = [
 
 [tool.uv]
 exclude-newer = "1 day"
+# footfault comes from the same author, so its releases need not wait a day.
+exclude-newer-package = { footfault = "0 days" }
 
 [tool.uv.audit]
 # Check the locked packages against OSV malware advisories before any sync

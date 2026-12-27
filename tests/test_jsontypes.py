@@ -1,14 +1,27 @@
+"""Types read as the values they admit: what joining, narrowing and writing
+one as an annotation keeps."""
+
+import ast
 import itertools
+from collections.abc import Callable
+
+import pytest
 
 from sfnx.jsontypes import (
+    ANNOTATIONS,
     ARRAY,
     BOOLEAN,
     NULL,
     NUMBER,
     OBJECT,
     STRING,
+    AnnotationError,
     Type,
+    annotation,
+    article,
+    exclude,
     of,
+    restrict,
     structure,
     union,
 )
@@ -130,3 +143,143 @@ def test_an_empty_array_leaves_the_items_of_what_it_joins():
     for first, second, third in itertools.permutations([STR, empty, strings]):
         joined = union(union(first, second), third)
         assert joined is not None and joined.items == STR, (first, second, third)
+
+
+KINDS = (NUMBER, STRING, NULL, BOOLEAN, ARRAY, OBJECT)
+KIND_SETS = [
+    frozenset(picked)
+    for size in range(1, len(KINDS) + 1)
+    for picked in itertools.combinations(KINDS, size)
+]
+
+
+def test_a_test_that_passes_keeps_the_values_of_the_kinds_it_tests():
+    for declared, kinds in itertools.product([None, *TYPES], KIND_SETS):
+        kept = restrict(declared, kinds)
+        assert kept.kinds and kept.kinds <= kinds
+        for value in VALUES:
+            if admits(declared, value) and kind(value) in kinds:
+                assert admits(kept, value), (declared, kinds, value)
+
+
+def test_a_test_that_fails_keeps_the_values_of_the_other_kinds():
+    for declared, kinds in itertools.product(TYPES, KIND_SETS):
+        kept = exclude(declared, kinds)
+        # Nothing is left where the test cannot fail, and the type stays.
+        assert kept.kinds == (declared.kinds - kinds or declared.kinds)
+        for value in VALUES:
+            if admits(declared, value) and kind(value) not in kinds:
+                assert admits(kept, value), (declared, kinds, value)
+
+
+Admits = Callable[[object], bool]
+
+
+def of_kind(name: str) -> Admits:
+    return lambda value: kind(value) == name
+
+
+def listing(item: Admits) -> Admits:
+    return lambda value: isinstance(value, list) and all(map(item, value))
+
+
+def keyed(item: Admits) -> Admits:
+    return lambda value: isinstance(value, dict) and all(map(item, value.values()))
+
+
+def either(one: Admits, other: Admits) -> Admits:
+    return lambda value: one(value) or other(value)
+
+
+# Annotations with the values they stand for in Python, a TypedDict class
+# named Named among them.
+NAMED = structure(("a", NUM))
+SCALARS: list[tuple[str, Admits]] = [
+    ("float", of_kind(NUMBER)),
+    ("int", of_kind(NUMBER)),
+    ("str", of_kind(STRING)),
+    ("bool", of_kind(BOOLEAN)),
+    ("None", of_kind(NULL)),
+    ("list", of_kind(ARRAY)),
+    ("dict", of_kind(OBJECT)),
+    ("Named", lambda value: admits(NAMED, value)),
+]
+NESTED = [
+    *SCALARS,
+    *((f"list[{text}]", listing(holds)) for text, holds in SCALARS),
+    *((f"dict[str, {text}]", keyed(holds)) for text, holds in SCALARS),
+]
+DEEPER = [
+    *NESTED,
+    *((f"list[{text}]", listing(holds)) for text, holds in NESTED),
+    *((f"dict[str, {text}]", keyed(holds)) for text, holds in NESTED),
+]
+
+
+def parsed(text: str) -> ast.expr:
+    return ast.parse(text, mode="eval").body
+
+
+def test_an_annotation_admits_the_values_it_stands_for():
+    for text, holds in DEEPER:
+        declared = annotation(parsed(text), {"Named": NAMED})
+        assert [admits(declared, v) for v in VALUES] == [holds(v) for v in VALUES], text
+
+
+def test_a_union_admits_the_values_of_each_side():
+    for (one, holds), (other, holds_too) in itertools.product(NESTED, repeat=2):
+        declared = annotation(parsed(f"{one} | {other}"), {"Named": NAMED})
+        left = annotation(parsed(one), {"Named": NAMED})
+        right = annotation(parsed(other), {"Named": NAMED})
+        assert declared.kinds == left.kinds | right.kinds
+        for value in VALUES:
+            if holds(value) or holds_too(value):
+                assert admits(declared, value), (one, other, value)
+
+
+def test_what_declares_no_json_type_is_refused_where_it_is_written():
+    bad = ["Any", "object", "set", "Named", "'str'", "1", "True", "x.y", "list & str"]
+    bad += [
+        "set[str]",
+        "x.list[str]",
+        "dict[str]",
+        "dict[int, str]",
+        "dict[str, str, 1]",
+    ]
+    bad += ["dict['str', str]", "tuple[str, str]", "()"]
+    holders = ["{}", "list[{}]", "dict[str, {}]", "{} | None", "str | list[{}]"]
+    for text, holder in itertools.product(bad, holders):
+        written = holder.format(text)
+        with pytest.raises(AnnotationError) as raised:
+            annotation(parsed(written))
+        assert ast.get_source_segment(written, raised.value.node) == text
+        assert str(raised.value) == ANNOTATIONS
+
+
+def test_a_type_is_described_by_the_name_of_each_kind():
+    for kinds in KIND_SETS:
+        described = Type(kinds).describe().split(" | ")
+        assert frozenset(described) == kinds
+        assert len(described) == len(kinds)
+
+
+def test_a_type_has_one_kind_only_where_it_admits_one():
+    for kinds in KIND_SETS:
+        found = Type(kinds).kind
+        assert (found is not None) == (len(kinds) == 1)
+        assert found is None or found in kinds
+
+
+def test_an_article_is_an_before_the_sound_of_a_vowel():
+    """Only array and object start with one."""
+    for first, rest in itertools.product(KINDS, ["", *(f" | {k}" for k in KINDS)]):
+        said, _, described = article(first + rest).partition(" ")
+        assert described == first + rest
+        assert said == ("an" if first in {ARRAY, OBJECT} else "a")
+
+
+def test_a_field_has_the_type_of_the_values_under_it():
+    for declared, value in itertools.product(TYPES, VALUES):
+        if isinstance(value, dict) and admits(declared, value):
+            for key, item in value.items():
+                assert admits(declared.field(key), item), (declared, value)

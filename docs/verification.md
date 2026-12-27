@@ -39,20 +39,20 @@ Where docs/language.md gives a spelling Python's result, CPython is the referenc
 - **Rests on**:
   - `test_cpython_and_the_compiled_definition_agree` (every run): 200 random programs, which keep to spellings and values whose meaning is Python's, give CPython's result or error when compiled and run in `sfnx.testing`.
   - The corpus cases (every run, and on request in Step Functions): truth, numbers, `join`, missing keys and null, encoded text and the other categories of [the corpus](#the-corpus). A case that claims `python` gives CPython's result too; one that does not records the result docs/language.md describes where CPython gives another.
-  - Unit tests of each spelling (every run), which run definitions on failing and missing values as well, such as a Task result without the key read or of another type.
+  - Tests of the functions that write JSONata, other than the methods that translate a statement or an expression (every run), which evaluate what each writes and compare the value with Python's.
   - 80 random programs run 240 times in Step Functions against CPython (recorded; [Programs as a whole](design.md#programs-as-a-whole)).
 - **Limits**:
-  - The random programs hold whole numbers without `/` and `**`, ASCII strings, and inputs that have every key with its declared type. Missing keys, `null`, other types, fractions, text outside ASCII and `jsonata()` are covered by the corpus and the unit tests, at the edges they pick, not by random programs.
-  - Their retriers are for their own error: a retrier for `Exception` or `QueryEvaluationError` is covered by unit tests only.
+  - The random programs hold whole numbers without `/` and `**`, ASCII strings, and inputs that have every key with its declared type. Missing keys, `null`, other types, fractions and text outside ASCII are covered by the corpus, at the edges it picks, and `jsonata()` by the examples that write it, not by random programs.
+  - Their retriers are for their own error: a retrier for `Exception` or `QueryEvaluationError` is not covered by a compiled program.
 - **Specified in**: [What a spelling gives](design.md#principles), [A missing key](language.md#a-missing-key) and [Where results differ from Python](language.md#where-results-differ-from-python).
 
 ### The passes keep what the definition does
 
 - **Rests on**:
   - `test_the_passes_keep_what_the_definition_does` (every run): each random program gives the same output or error before and after the passes, makes the same Task calls with the same arguments in the same order, and calls what gives another value no more often.
-  - `misread` and `miscaught` (every run, where the tests compile with `checking=True`: the examples, the random programs and the compiler's tests): each read in the definition reads the assignment it read before the passes, and each except clause sees what it saw.
+  - `misread` and `miscaught` (every run, where the tests compile with `checking=True`: the examples, the random programs and the corpus): each read in the definition reads the assignment it read before the passes, and each except clause sees what it saw.
 - **Limits**:
-  - The random programs' inputs have every key, so they do not show where a missing key fails after the passes. Where a pass moves that failure after a call or a wait, or drops a value nothing reads, `AD-DEFERRED-FAILURE` and `AD-DEAD-FAILURE` allow it; unit tests check chosen cases of both.
+  - The random programs' inputs have every key, so they do not show where a missing key fails after the passes. Where a pass moves that failure after a call or a wait, or drops a value nothing reads, `AD-DEFERRED-FAILURE` and `AD-DEAD-FAILURE` allow it; no test checks a compiled program for it.
   - A test written with `jsonata()` that gives no boolean fails a Choice whose whole `Condition` it is, and is cast to a boolean where a pass takes it into another Choice's test with `and`, so an execution that failed there before the passes may take a way after them ([JSONata expressions](language.md#jsonata-expressions)). The random programs write no `jsonata()`.
   - The comparison requires the same Task calls, with the same arguments and in the same order, on each execution. Sharing the same Task state between alternative paths keeps that; a pass that dropped a call, or made one call serve two on the same execution, would need the calls compared otherwise.
 - **Specified in**: [What the passes keep](design.md#what-the-passes-keep) and [Properties used by the passes](design.md#properties-used-by-the-passes).

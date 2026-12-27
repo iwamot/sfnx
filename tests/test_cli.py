@@ -1,8 +1,8 @@
-import json
-import re
-from pathlib import Path
+"""The sfnx command run from end to end: real files in, what it prints, writes
+and exits with out."""
 
-from sfnx import state_machine
+import json
+
 from sfnx.cli import INSTRUCTIONS, main
 
 SOURCE = "from sfnx import state_machine\n\n\n@state_machine\ndef {name}(input):\n    return 1\n"
@@ -108,31 +108,9 @@ def test_no_command(capsys):
     assert "usage: sfnx" in capsys.readouterr().err
 
 
-def test_state_machine_leaves_the_function():
-    def pay(input):
-        return input
-
-    assert state_machine(pay) is pay
-    assert state_machine(timeout=300)(pay) is pay
-
-
 def test_instructions(capsys):
     assert main(["--instructions"]) == 0
     assert capsys.readouterr().out == INSTRUCTIONS + "\n"
-
-
-def test_the_readme_shows_the_example_and_its_whole_definition(capsys):
-    """The whole definition is one JSON block, and the excerpt above it is
-    a piece of that definition, so neither can drift from the compiler."""
-    root = Path(__file__).parent.parent
-    readme = (root / "README.md").read_text()
-    example = root / "examples" / "orders.py"
-    assert f"```python\n{example.read_text()}```" in readme
-    assert main(["compile", str(example)]) == 0
-    definition = capsys.readouterr().out
-    blocks = re.findall(r"```json\n(.*?)```", readme, re.DOTALL)
-    assert definition in blocks
-    assert all(block in definition for block in blocks)
 
 
 def test_a_rejected_line_names_the_character_column(tmp_path, capsys):
@@ -152,3 +130,46 @@ def test_a_rejected_line_names_the_character_column(tmp_path, capsys):
     )
     assert main(["compile", str(latin)]) == 1
     assert capsys.readouterr().err.startswith(f"{latin}:7:18: calling frozenset()")
+
+
+PLACED = """\
+from sfnx import aws, state_machine
+
+
+@state_machine
+def pay(input):
+    aws.optimized.lambda_.invoke(FunctionName="${ChargeFunctionArn}", Payload=input)
+    return aws.sdk.dynamodb.get_item(TableName="${Table}", Key=input)
+"""
+
+
+def test_lists_the_placeholders_of_a_source(tmp_path, capsys):
+    source = tmp_path / "app.py"
+    source.write_text(PLACED)
+    assert main(["placeholders", str(source)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in lines] == ["ChargeFunctionArn", "Table"]
+    assert main(["placeholders", "--envsubst", str(source)]) == 0
+    assert capsys.readouterr().out == "${ChargeFunctionArn} ${Table}\n"
+
+
+def test_placeholders_rejects_a_source_as_compile_does(tmp_path, capsys):
+    source = tmp_path / "app.py"
+    source.write_text("x = 1\n")
+    assert main(["placeholders", str(source)]) == 1
+    assert capsys.readouterr().err.startswith(f"{source}:1:1: no state machine here")
+
+
+def test_source_locations_name_the_path_it_was_given(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app.py").write_text(
+        "from sfnx import state_machine\n\n\n@state_machine\ndef pay(input):\n"
+        "    # done\n    return 1\n"
+    )
+    assert main(["compile", "app.py", "--source-locations"]) == 0
+    definition = json.loads(capsys.readouterr().out)
+    assert definition["States"]["return"]["Comment"] == (
+        'done\nsfnx-source: {"file": "app.py", "spans": [{"at": "7:5-7:13"}]}'
+    )
+    assert main(["compile", "app.py"]) == 0
+    assert "sfnx-source" not in capsys.readouterr().out

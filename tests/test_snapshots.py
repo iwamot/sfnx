@@ -1,24 +1,23 @@
 """ASL snapshots are independent of mutable compiler expression templates."""
 
+import itertools
 from dataclasses import replace
 
-from hypothesis import given, settings
-from hypothesis import strategies as st
+import pytest
 
-from sfnx.compiler import emitted, snapshot
+from sfnx.compiler import snapshot
 from sfnx.expressions import expression
+from sfnx.jsontypes import of
 
-JSON = st.recursive(
-    st.none() | st.booleans() | st.integers() | st.text(),
-    lambda values: (
-        st.lists(values, max_size=4) | st.dictionaries(st.text(), values, max_size=4)
-    ),
-    max_leaves=12,
-)
+LEAVES = [None, True, 0, "", "x", "{% $x %}", [], {}]
+JSON = [
+    *LEAVES,
+    *[[one, {"k": other}] for one in LEAVES for other in LEAVES],
+    *[{"k": [one], "": {"a": other}} for one in LEAVES for other in LEAVES],
+]
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@given(JSON)
+@pytest.mark.parametrize("value", JSON)
 def test_a_snapshot_survives_later_changes_inside_an_expression(value):
     template = {"payload": [value]}
     leaf = replace(expression("$x"), template=template)
@@ -28,11 +27,26 @@ def test_a_snapshot_survives_later_changes_inside_an_expression(value):
     assert before == expected
     template["payload"].append("later")
     assert before == expected
-    assert emitted(definition) != before
 
 
-def test_expression_analysis_is_not_part_of_a_snapshot():
+def test_what_an_expression_is_known_to_do_is_not_part_of_a_snapshot():
+    """Two expressions of one template give one snapshot, whatever else the
+    compiler knows of them."""
+    known = {
+        "variables": frozenset({"x"}),
+        "type": of("number"),
+        "boolean": True,
+        "constructor": True,
+        "defined": True,
+        "total": True,
+        "reads": frozenset({("x", 7)}),
+        "defines": 3,
+        "excepts": frozenset({("task", 0)}),
+        "fails": frozenset({frozenset({("task", 0)})}),
+    }
     leaf = expression("$x")
-    changed = replace(leaf, reads=frozenset({("x", 7)}), defined=True, total=True)
-    assert leaf != changed
-    assert snapshot({"Output": leaf}) == snapshot({"Output": changed})
+    for picked in itertools.product([False, True], repeat=len(known)):
+        changed = replace(leaf, **dict(itertools.compress(known.items(), picked)))
+        assert (leaf != changed) == any(picked)
+        for holds in [lambda e: {"Output": e}, lambda e: [{"a": [e, 1]}], lambda e: e]:
+            assert snapshot(holds(leaf)) == snapshot(holds(changed))

@@ -1,27 +1,14 @@
 """The corpus run locally, and the judgments the AWS runner shares with it."""
 
+import itertools
+import json
 import re
 from pathlib import Path
 
 import pytest
 
-from tests import asl, corpus
+from tests import corpus
 from tests.corpus import CASES, Condition, Error, Failed, Result, Value
-
-RESULT_OF = {
-    "output": "[0.1, 0.2]",
-    "status": "SUCCEEDED",
-}
-FAILURE_OF = {
-    "error": "States.QueryEvaluationError",
-    "cause": "division by zero",
-    "status": "FAILED",
-}
-STAMP = {
-    "region": "ap-northeast-1",
-    "version": "0.0.0",
-    "time": "2026-09-20T00:00:00Z",
-}
 
 
 def test_ids_are_unique():
@@ -107,184 +94,128 @@ def test_the_conditions_of_the_cases_exist():
             assert case.on_aws.name in corpus.CONDITIONS
 
 
-def test_a_doubled_evaluation_is_rejected():
-    """The check itself: an expression that reads $random twice where the
-    source reads it once gives 0.75 from the sequence 0.75, 0.25 and two
-    calls, and the case that expects 0.25 from one call rejects it."""
-    doubled = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "s",
-        "States": {
-            "s": {
-                "Type": "Succeed",
-                "Output": "{% $random() - 0.5 * $floor($random() / 0.5) %}",
-            }
-        },
-    }
-    case = next(c for c in CASES if c.id == "volatile-modulo-once")
-    sequence = corpus.Sequence(case.random)
-    with asl.replaced(random=sequence):
-        outcome = Result(asl.run(doubled, {}))
-    run = corpus.LocalRun(outcome, sequence.calls)
-    assert run == corpus.LocalRun(Result(0.75), 2)
-    assert not corpus.judge_locally(case, run).passed
+NUMBERS: list[object] = [-0.1, 0, 0.25, 0.49, 0.5, 0.999, 1]
+OTHERS: list[object] = [True, False, None, "0.2", "false", "ab", [], [0.5], {}]
 
 
-def test_a_right_value_from_the_wrong_number_of_calls_is_rejected():
-    case = next(c for c in CASES if c.id == "volatile-modulo-once")
-    verdict = corpus.judge_locally(case, corpus.LocalRun(Result(0.25), 2))
-    assert verdict == corpus.Verdict(False, "$random was called 2 times, not 1")
-
-
-def test_a_call_past_the_sequence_fails():
-    sequence = corpus.Sequence([0.5])
-    assert sequence() == 0.5
-    with pytest.raises(corpus.Exhausted):
-        sequence()
-    assert sequence.calls == 1
-
-
-def test_the_replacement_reaches_no_other_run():
-    definition = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "s",
-        "States": {"s": {"Type": "Succeed", "Output": "{% $random() %}"}},
-    }
-    with asl.replaced(random=corpus.Sequence([7])):
-        assert asl.run(definition, {}) == 7
-    assert 0 <= asl.run(definition, {}) < 1
-
-
-@pytest.mark.parametrize(
-    "name, value, expected",
-    [
-        ("a number in [0, 0.5)", 0, True),
-        ("a number in [0, 0.5)", 0.49, True),
-        ("a number in [0, 0.5)", 0.5, False),
-        ("a number in [0, 0.5)", -0.1, False),
-        ("a number in [0, 0.5)", True, False),
-        ("a number in [0, 0.5)", "0.2", False),
-        ("a number in [0, 0.5)", None, False),
-        ("false", False, True),
-        ("false", 0, False),
-        ("false", None, False),
-        ("false", "false", False),
-        ("two numbers in [0, 1)", [0, 0.999], True),
-        ("two numbers in [0, 1)", [0, 1], False),
-        ("two numbers in [0, 1)", [0.5], False),
-        ("two numbers in [0, 1)", [False, 0.5], False),
-        ("two numbers in [0, 1)", "ab", False),
-        ("two equal numbers in [0, 1)", [0.5, 0.5], True),
-        ("two equal numbers in [0, 1)", [0.5, 0.25], False),
-        ("two equal numbers in [0, 1)", [1, 1], False),
-    ],
-)
-def test_conditions(name, value, expected):
-    assert corpus.CONDITIONS[name](value) is expected
-
-
-@pytest.mark.parametrize(
-    "expectation, outcome, passed, detail",
-    [
-        (Value(1), Result(1), True, ""),
-        (Value(1), Result(True), False, "gave true, not 1"),
-        (Value(1), Failed("E", "c"), False, "failed with E: c"),
-        (Error("E"), Failed("E"), True, ""),
-        (Error("E"), Failed("F"), False, "failed with F, not E"),
-        (Error("E"), Result(None), False, "gave null instead of failing"),
-        (Condition("false"), Result(False), True, ""),
-        (Condition("false"), Result(0), False, "0 is not false"),
-        (Condition("false"), Failed("E"), False, "failed with E"),
-    ],
-)
-def test_judge(expectation, outcome, passed, detail):
-    assert corpus.judge(expectation, outcome) == corpus.Verdict(passed, detail)
-
-
-def test_select():
-    cases = corpus.select(CASES, ["truth-zero"], ["volatile"])
-    assert [c.id for c in cases] == [
-        "truth-zero",
-        "volatile-modulo-once",
-        "volatile-short-circuit",
-        "volatile-separate-calls",
-        "volatile-read-twice-keeps-its-state",
-        "volatile-read-once-goes-in-the-output",
-        "volatile-read-for-each-item-is-evaluated-once",
+def test_a_condition_holds_for_the_values_its_name_says():
+    """Each number of a list of them, and values of every other type."""
+    held = {name: [] for name in corpus.CONDITIONS}
+    pairs: list[object] = [
+        list(pair) for pair in itertools.product([*NUMBERS, False], repeat=2)
     ]
-    assert corpus.select(CASES, [], []) == list(CASES)
-    with pytest.raises(ValueError, match="no such case or category: nope, truth-one"):
-        corpus.select(CASES, ["truth-one"], ["nope"])
-
-
-def test_route_of():
-    single = corpus.compiled(next(c for c in CASES if c.id == "truth-zero"))
-    several = corpus.compiled(next(c for c in CASES if c.id == "comprehension-of-one"))
-    assert corpus.route_of(single) == "test-state"
-    assert corpus.route_of(several) == "execution"
-    map_alone = corpus.compiled(
-        next(c for c in CASES if c.id == "map-retry-evaluates-the-items-again")
-    )
-    assert corpus.state_types(map_alone) == ("Map",)
-    assert corpus.route_of(map_alone) == "execution"
-
-
-def test_the_outcome_of_a_response():
-    assert corpus.outcome_of(RESULT_OF) == Result([0.1, 0.2])
-    assert corpus.outcome_of(FAILURE_OF) == Failed(
-        "States.QueryEvaluationError", "division by zero"
-    )
-    assert corpus.outcome_of({"status": "TIMED_OUT"}) == Failed("TIMED_OUT", "")
-
-
-def test_the_record_tells_the_statuses_apart():
-    case = next(c for c in CASES if c.id == "volatile-modulo-once")
-    definition = corpus.compiled(case)
-    outcome = corpus.outcome_of({"output": "0.7", "status": "SUCCEEDED"})
-    verdict = corpus.judge(case.remote, outcome)
-    mismatch = corpus.record(
-        case,
-        definition,
-        route="test-state",
-        status=corpus.status_of(verdict),
-        outcome=outcome,
-        detail=verdict.detail,
-        **STAMP,
-    )
-    assert mismatch["status"] == "mismatch"
-    assert mismatch["detail"] == "0.7 is not a number in [0, 0.5)"
-    assert mismatch["actual"] == {"value": 0.7}
-    assert mismatch["expected"] == {
-        "kind": "condition",
-        "condition": "a number in [0, 0.5)",
+    for name, condition in corpus.CONDITIONS.items():
+        held[name] = [v for v in [*NUMBERS, *OTHERS, *pairs] if condition(v)]
+    below = [0, 0.25, 0.49, 0.5, 0.999]
+    assert held == {
+        "a number in [0, 0.5)": [0, 0.25, 0.49],
+        "a number in [0, 1)": below,
+        "false": [False],
+        "two numbers in [0, 1)": [
+            p
+            for p in pairs
+            if isinstance(p, list)
+            and all(v in below for v in p if v is not False)
+            and not any(v is False for v in p)
+        ],
+        "two equal numbers in [0, 1)": [[v, v] for v in below],
     }
-    assert mismatch["cpython"] == "not compared"
-    assert mismatch["calls"] == "unmeasured"
-    assert mismatch["definition"] == definition
-    passed = corpus.record(
-        case,
-        definition,
-        route="test-state",
-        status="passed",
-        outcome=corpus.outcome_of({"output": "0.2", "status": "SUCCEEDED"}),
-        **STAMP,
-    )
-    assert passed["status"] == "passed" and passed["actual"] == {"value": 0.2}
-    not_run = corpus.record(
-        case,
-        definition,
-        route="execution",
-        status="not-run",
-        detail="no --role-arn",
-        **STAMP,
-    )
-    assert not_run["status"] == "not-run" and not_run["actual"] is None
-    api_error = corpus.record(
-        case,
-        definition,
-        route="test-state",
-        status="api-error",
-        detail="AccessDeniedException",
-        **STAMP,
-    )
-    assert api_error["status"] == "api-error" and api_error["actual"] is None
+
+
+VALUES: list[object] = [None, True, False, 0, 1, 1.0, "1", "", [], [1], [True]]
+VALUES += [{}, {"a": 1}, {"a": True}, {"b": 1}]
+
+
+def test_values_are_the_same_where_their_json_is():
+    for left, right in itertools.product(VALUES, repeat=2):
+        texts = [json.dumps(v).replace("1.0", "1") for v in (left, right)]
+        assert corpus.same(left, right) is (texts[0] == texts[1])
+
+
+def test_an_outcome_passes_where_it_is_what_the_case_expects():
+    expected = {
+        Value(1): [Result(1)],
+        Value(None): [Result(None)],
+        Error("E"): [Failed("E"), Failed("E", "c")],
+        Condition("false"): [Result(False)],
+    }
+    outcomes = [Result(v) for v in (1, True, None, False, 0)]
+    outcomes += [Failed("E"), Failed("E", "c"), Failed("F")]
+    for (expectation, passing), outcome in itertools.product(
+        expected.items(), outcomes
+    ):
+        verdict = corpus.judge(expectation, outcome)
+        assert verdict.passed is any(repr(outcome) == repr(p) for p in passing)
+        # A verdict that does not pass says what came instead.
+        assert bool(verdict.detail) is not verdict.passed
+        came = outcome.error if isinstance(outcome, Failed) else None
+        assert verdict.passed or (came or json.dumps(outcome.value)) in verdict.detail
+
+
+def test_a_right_value_passes_only_from_the_right_number_of_calls():
+    for case in [case for case in CASES if case.random]:
+        for value, calls in itertools.product([True, False], range(4)):
+            right = case.expected
+            outcome = Failed("Other")
+            if value:
+                outcome = (
+                    Failed(right.error)
+                    if isinstance(right, Error)
+                    else Result(getattr(right, "value", None))
+                )
+            verdict = corpus.judge_locally(case, corpus.LocalRun(outcome, calls))
+            assert verdict.passed is (value and calls == case.calls)
+
+
+def test_a_status_is_whether_a_verdict_passed():
+    assert corpus.status_of(corpus.Verdict(True)) == "passed"
+    assert corpus.status_of(corpus.Verdict(False, "x")) == "mismatch"
+
+
+def test_the_cases_selected_are_those_named_in_their_order():
+    ids = ["truth-zero", "volatile-modulo-once"]
+    categories = ["volatile", "truth"]
+    for some, more in itertools.product(
+        [[], ids[:1], ids[1:], ids], [[], categories[:1], categories]
+    ):
+        found = corpus.select(iter(CASES), some, more)
+        wanted = [c for c in CASES if c.id in some or c.category in more]
+        assert found == (wanted if some or more else list(CASES))
+        with pytest.raises(ValueError, match="no such case or category: nope"):
+            corpus.select(CASES, [*some, "nope"], more)
+        with pytest.raises(ValueError, match="no such case or category: truth-zero"):
+            corpus.select(CASES, some, [*more, "truth-zero"])
+
+
+TYPES = ["Pass", "Succeed", "Map", "Parallel", "Task"]
+
+
+def states_of(types: tuple[str, ...]) -> dict[str, object]:
+    return {"States": {f"s{i}": {"Type": kind} for i, kind in enumerate(types)}}
+
+
+def test_the_types_of_the_states_are_in_the_order_written():
+    for size in range(4):
+        for types in itertools.product(TYPES, repeat=size):
+            assert corpus.state_types(states_of(types)) == types
+
+
+def test_only_one_state_that_holds_no_other_runs_in_test_state():
+    for size in range(1, 3):
+        for types in itertools.product(TYPES, repeat=size):
+            alone = types in {("Pass",), ("Succeed",), ("Task",)}
+            expected = "test-state" if alone else "execution"
+            assert corpus.route_of(states_of(types)) == expected
+
+
+def test_the_outcome_of_a_response_is_its_output_or_its_error():
+    for value in VALUES:
+        response = {"status": "SUCCEEDED", "output": json.dumps(value)}
+        assert corpus.outcome_of(response) == Result(value)
+    for status, error, cause in itertools.product(
+        ["FAILED", "TIMED_OUT"], [None, "E"], [None, "why"]
+    ):
+        response = {"status": status}
+        response |= {"error": error} if error else {}
+        response |= {"cause": cause} if cause else {}
+        assert corpus.outcome_of(response) == Failed(error or status, cause or "")

@@ -7,30 +7,33 @@ keeps across branches, catchers, loops, nested scopes and disconnected states.
 import copy
 from itertools import pairwise
 
-from hypothesis import given, settings
-from hypothesis import strategies as st
+import pytest
 
 from sfnx.compiler import drop_dead_assignments, emitted, from_asl, live_reads
+from tests.machines import Picks
 
 VARIABLES = ("a", "b", "c")
-NAMES = st.sets(st.sampled_from(VARIABLES))
+SEEDS = range(500)
 
 
-@st.composite
-def graphs(draw):
-    names = [f"s{i}" for i in range(draw(st.integers(1, 10)))]
-    target = st.sampled_from(names)
+def some(pick):
+    """Some of the variables."""
+    return {v for v in VARIABLES if pick.random() < 0.5}
+
+
+def graph(pick):
+    names = [f"s{i}" for i in range(pick.randint(1, 10))]
     states, reads, edges = {}, {}, {}
     for name in names:
-        kind = draw(st.sampled_from(("Wait", "Choice", "Task", "Parallel", "Succeed")))
-        reads[name] = draw(NAMES)
-        own = dict.fromkeys(sorted(draw(NAMES)), 0)
+        kind = pick.choice(["Wait", "Choice", "Task", "Parallel", "Succeed"])
+        reads[name] = some(pick)
+        own = dict.fromkeys(sorted(some(pick)), 0)
         output = {v: "{% $" + v + " %}" for v in sorted(reads[name])}
         if kind == "Succeed":
             states[name] = {"Type": kind, "Output": output}
             edges[name] = []
             continue
-        default = draw(target)
+        default = pick.choice(names)
         state = {"Type": kind, "Assign": own}
         edges[name] = [(default, set(own))]
         if kind == "Choice":
@@ -39,8 +42,8 @@ def graphs(draw):
             condition = (
                 "{% " + " or ".join(f"${v}" for v in sorted(reads[name])) + " %}"
             )
-            for _ in range(draw(st.integers(1, 3))):
-                next_state, assigned = draw(target), draw(NAMES)
+            for _ in range(pick.randint(1, 3)):
+                next_state, assigned = pick.choice(names), some(pick)
                 rules.append(
                     {
                         "Condition": condition if reads[name] else True,
@@ -66,7 +69,7 @@ def graphs(draw):
             else:
                 if kind == "Task":
                     state["Resource"] = "arn:aws:states:::lambda:invoke"
-                caught, assigned = draw(target), draw(NAMES)
+                caught, assigned = pick.choice(names), some(pick)
                 state["Catch"] = [
                     {
                         "ErrorEquals": ["States.ALL"],
@@ -94,10 +97,9 @@ def reaches_read(start, variable, reads, edges):
     return False
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@given(graphs())
-def test_liveness_finds_exactly_the_reads_reachable_before_assignment(graph):
-    states, reads, edges = graph
+@pytest.mark.parametrize("seed", SEEDS)
+def test_liveness_finds_exactly_the_reads_reachable_before_assignment(seed):
+    states, reads, edges = graph(Picks(seed))
     expected = {
         name: {v for v in VARIABLES if reaches_read(name, v, reads, edges)}
         for name in states
@@ -105,14 +107,14 @@ def test_liveness_finds_exactly_the_reads_reachable_before_assignment(graph):
     assert live_reads(states) == expected
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@given(graphs(), st.booleans())
-def test_dead_assignments_and_their_passes_are_removed(graph, at_start):
+@pytest.mark.parametrize("at_start", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_dead_assignments_and_their_passes_are_removed(seed, at_start):
     """Only values read before reassignment remain. A Task or Parallel also
     keeps values its evaluation-error catcher reads, unless that catcher
     replaces them. The graph's assignments hold literals, so deleting one
     does not make another assignment dead."""
-    states, reads, edges = graph
+    states, reads, edges = graph(Picks(seed))
     expected = copy.deepcopy(states)
     for name, state in expected.items():
         holders = [state, *state.get("Choices", []), *state.get("Catch", [])]
@@ -159,31 +161,26 @@ def test_dead_assignments_and_their_passes_are_removed(graph, at_start):
     }
 
 
-VALUES = st.one_of(
-    st.sampled_from(
-        [
-            (0, None),
-            ("{% $states.input.a %}", None),
-            ("{% [$map($states.input.a, function($v) { $v })] %}", None),
-        ]
-    ),
-    st.sampled_from(
-        [
-            ("{% $" + v + suffix + " %}", v)
-            for v in VARIABLES
-            for suffix in ("", ".field")
-        ]
-    ),
-)
+VALUES = [
+    (0, None),
+    ("{% $states.input.a %}", None),
+    ("{% [$map($states.input.a, function($v) { $v })] %}", None),
+]
+READS = [("{% $" + v + end + " %}", v) for v in VARIABLES for end in ("", ".field")]
 
 
-@settings(max_examples=200, derandomize=True, database=None, deadline=None)
-@given(st.lists(st.tuples(st.sampled_from(VARIABLES), VALUES), max_size=20), NAMES)
-def test_only_assignments_contributing_to_the_return_remain(steps, returned):
+@pytest.mark.parametrize("seed", SEEDS)
+def test_only_assignments_contributing_to_the_return_remain(seed):
     """Track the origins of values forward through a straight-line program.
     Only origins contributing to the return survive, including through
     copies, self-assignment and field reads. The input path or comprehension
     may spell a variable's name without reading that variable."""
+    pick = Picks(seed)
+    returned = some(pick)
+    steps = [
+        (pick.choice(VARIABLES), pick.choice(pick.choice([VALUES, READS])))
+        for _ in range(pick.randint(0, 20))
+    ]
     assignments = {"init": dict.fromkeys(VARIABLES, 0)}
     origins = {v: {("init", v)} for v in VARIABLES}
     for i, (variable, (value, read)) in enumerate(steps):
