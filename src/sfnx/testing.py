@@ -505,12 +505,14 @@ def evaluate(code: str, variables: Mapping[str, object], states: object) -> obje
     expression.register_lambda("random", random_number)
     expression.register_lambda("range", range_numbers)
     expression.register_lambda("now", now)
-    expression.register_lambda("millis", lambda: int(time.time() * 1000))
+    expression.register_lambda("millis", millis)
     expression.register_lambda("hash", digest)
     expression.register_lambda("partition", partition)
     # The functions whose Step Functions behavior differs from jsonata-python's.
     for name, function in DIFFERING.items():
         expression.register_function(name, Replaced(name, function))
+    for name in [*NO_NULL, *NULL_AS_ITEM]:
+        expression.register_function(name, NullRead(name))
     for name in CASTS:
         expression.register_function(name, Cast(name))
     for name, function in REPLACED.get({}).items():
@@ -614,6 +616,103 @@ CASTS = {
 }
 
 
+# The built-in functions that fail on null, by the positions it fails in, where
+# jsonata-python raises a Python exception (measured).
+NO_NULL = {
+    "abs": {1},
+    "ceil": {1},
+    "floor": {1},
+    "round": {1, 2},
+    "sqrt": {1},
+    "power": {1, 2},
+    "formatBase": {1, 2},
+    "formatInteger": {1, 2},
+    "parseInteger": {1, 2},
+    "join": {2},
+    "sift": {1},
+}
+# The built-in functions that read null in the place of an array as an array
+# of null alone, where jsonata-python reads no items, by those positions, all
+# of them where None (measured).
+NULL_AS_ITEM: dict[str, set[int] | None] = {
+    "count": {1},
+    "reverse": {1},
+    "shuffle": {1},
+    "single": {1},
+    "sort": {1},
+    "map": {1},
+    "filter": {1},
+    "reduce": {1},
+    "zip": None,
+}
+
+
+class NullRead(jsonata.Jsonata.JFunction):
+    """The built-in function of a name, with its signature, reading null as
+    Step Functions does, as NO_NULL and NULL_AS_ITEM say. $sort of items that
+    are not all strings or all numbers fails without a function to compare
+    them, unless there is one item (measured)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(None, None)
+        frame = jsonata.Jsonata.static_frame
+        assert frame is not None
+        built_in = frame.lookup(name)
+        assert isinstance(built_in, jsonata.Jsonata.JFunction)
+        self.built_in = built_in
+        self.signature = built_in.signature
+        self.function_name = built_in.function_name
+        self.name = name
+
+    def validate(self, args: object, context: object) -> object:
+        # Before the signature is checked, which takes null for undefined where
+        # it asks for an array.
+        assert self.signature is not None and isinstance(args, list)
+        return self.signature.validate(with_nulls_read(self.name, args), context)
+
+    def call(self, input: object, args: object) -> object:
+        # The context the signature put in the place of an argument, or null
+        # where a function such as $map calls this one.
+        written = with_nulls_read(self.name, args if isinstance(args, list) else [])
+        if (
+            self.name == "sort"
+            and written[1:] in ([], [None])
+            and not sortable(written[0])
+        ):
+            raise jsonata.JException(
+                "D3070: The single argument form of the sort function can only be"
+                " applied to an array of strings or an array of numbers"
+            )
+        return self.built_in.call(input, written)
+
+    def get_number_of_args(self) -> int:
+        return self.built_in.get_number_of_args()
+
+
+def with_nulls_read(name: str, args: list) -> list:
+    """The arguments of a built-in function with each null as Step Functions
+    reads it there."""
+    fails = NO_NULL.get(name, set())
+    items = NULL_AS_ITEM.get(name, set())
+    read = []
+    for position, arg in enumerate(args, 1):
+        if arg is Utils.NULL_VALUE and position in fails:
+            raise mismatch(name, position)
+        one = arg is Utils.NULL_VALUE and (items is None or position in items)
+        read.append([arg] if one else arg)
+    return read
+
+
+def sortable(items: object) -> bool:
+    """Whether $sort orders the items without a function to compare them."""
+    return (
+        not isinstance(items, list)
+        or len(items) < 2
+        or all(isinstance(item, str) for item in items)
+        or all(is_number(item) for item in items)
+    )
+
+
 class Cast(jsonata.Jsonata.JFunction):
     """The built-in function of a name, with its signature, failing as Step
     Functions does where jsonata-python raises a Python exception, as CASTS
@@ -636,6 +735,8 @@ class Cast(jsonata.Jsonata.JFunction):
         written = args[0] if isinstance(args, list) and args else input
         if null_fails and written is Utils.NULL_VALUE:
             raise mismatch(self.name, 1)
+        if isinstance(args, list) and Utils.NULL_VALUE in args[1:]:
+            raise mismatch(self.name, args.index(Utils.NULL_VALUE, 1) + 1)
         try:
             return self.built_in.call(input, args)
         except ValueError as exc:
@@ -858,6 +959,12 @@ TIMEZONE = re.compile(r"[+-]\d{4}")
 
 def timezone_of(value: object) -> str | None:
     return value if isinstance(value, str) and TIMEZONE.fullmatch(value) else None
+
+
+def millis(*args: object) -> int:
+    """$millis, which takes no argument."""
+    at_most("millis", args, 0)
+    return int(time.time() * 1000)
 
 
 def now(*args: object) -> str:
