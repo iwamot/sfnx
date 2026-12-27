@@ -22,9 +22,7 @@ from sfnx.compiler import (
     commented,
     commented_with,
     decide,
-    decide_start,
     drop_dead_assignments,
-    drop_unreachable,
     emitted,
     end_before_returns,
     exits,
@@ -51,13 +49,16 @@ from sfnx.compiler import (
     same,
     same_states,
     share_states,
+    shared_comment,
     split_comment,
     spread_passes,
+    start_decided,
     strings,
     take_in_choices,
     template_code,
     then,
     thread_choices,
+    unreachable,
     ways_out,
     written_sum,
     written_test,
@@ -89,6 +90,11 @@ def does(definition: dict) -> list[tuple[object, ...]]:
 def tried(states: dict) -> dict[str, tuple]:
     """No state is in a try."""
     return dict.fromkeys(states, ())
+
+
+def decide_start(definition: dict[str, object]) -> None:
+    """The start decided, as thread_choices goes on from it."""
+    definition.update(start_decided(definition) or {})
 
 
 PASSES: list[Callable[[dict], object]] = [
@@ -235,13 +241,11 @@ def test_the_states_reached_without_one_are_those_on_a_path_past_it():
             assert reached_without(states, start, avoided) == expected
 
 
-def test_only_unreachable_states_are_dropped():
+def test_the_unreachable_states_are_those_on_no_path():
     for states in graphs():
         for start in states:
-            expected = {n: s for n, s in states.items() if n in walks(states, start)}
-            definition: dict[str, object] = {"StartAt": start, "States": dict(states)}
-            drop_unreachable(definition)
-            assert definition == {"StartAt": start, "States": expected}
+            expected = [name for name in states if name not in walks(states, start)]
+            assert unreachable({"StartAt": start, "States": states}) == expected
 
 
 def test_a_choice_circles_where_a_path_leads_back_to_it():
@@ -653,18 +657,51 @@ def test_a_state_that_is_another_s_equal_is_that_state():
         {"Output": 1, "Type": "Succeed"},
         {"Type": "Succeed", "Output": 2},
         {"Type": "Succeed", "Output": 1, "Comment": "c"},
-        {"Type": "Succeed", "Output": "{% $states.context.State.Name %}"},
     ]
     for picked in itertools.product(range(len(bodies)), repeat=3):
         states = {f"s{i}": copy.deepcopy(bodies[at]) for i, at in enumerate(picked)}
-        # The first two are equal, and the last reads its own name.
+        # The first two are equal.
         kinds = [0 if at == 1 else at for at in picked]
         expected = {
             f"s{i}": f"s{kinds.index(kind)}"
             for i, kind in enumerate(kinds)
-            if kind != 4 and kinds.index(kind) < i
+            if kinds.index(kind) < i
         }
+        given = copy.deepcopy(states)
         assert same_states(states) == expected
+        assert states == given
+
+
+def test_states_that_read_their_name_are_not_shared():
+    for code, same_name in itertools.product(
+        ["$states.context.State.Name", "$a"], [False, True]
+    ):
+        states: dict[str, object] = {
+            name: {"Type": "Succeed", "Output": "{% " + code + " %}"}
+            for name in ["one", "other"]
+        }
+        states["start"] = {
+            "Type": "Choice",
+            "Choices": [{"Condition": "{% $b %}", "Next": "one"}],
+            "Default": "one" if same_name else "other",
+        }
+        definition: dict[str, object] = {"StartAt": "start", "States": states}
+        share_states(definition)
+        assert ("other" in states) == (code != "$a")
+
+
+def test_a_shared_state_has_its_text_once_and_the_spans_of_both():
+    for text, spans, others in itertools.product(
+        [None, "one", "two\nlines"], [["1"], ["1", "2"]], [["1"], ["3", "2"]]
+    ):
+        first, second = (
+            "\n".join([*([text] if text else []), located(*held)])
+            for held in (spans, others)
+        )
+        joined = [*spans, *(span for span in others if span not in spans)]
+        expected = [*([text] if text else []), located(*joined)]
+        assert shared_comment(first, second) == "\n".join(expected)
+        assert shared_comment(text, text) == text
 
 
 def test_the_changed_states_are_those_that_differ_come_or_go():

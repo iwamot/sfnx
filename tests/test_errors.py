@@ -28,7 +28,7 @@ from sfnx.errors import (
     sdk,
     segment,
 )
-from sfnx.integrations import sdk_error
+from sfnx.integrations_service import sdk_error
 from sfnx.module import Module, module
 
 SOURCE = """\

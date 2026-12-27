@@ -13,7 +13,6 @@ state's own input, whether or not the move changes what it reads; these are
 the checks later work is to replace with proofs."""
 
 import json
-import logging
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -47,10 +46,6 @@ from sfnx.syntax import (
 # The errors a catcher or a retrier matches when a state's Assign or Output
 # fails.
 EVALUATION_ERRORS = frozenset({EVERYTHING, "States.QueryEvaluationError"})
-
-# Each refusal, at DEBUG, for whoever follows why a pass left a state where it
-# is: logging.getLogger("sfnx.legality").
-LEGALITY = logging.getLogger("sfnx.legality")
 
 PROOF = "proof"
 BLANKET = "blanket"
@@ -172,14 +167,6 @@ class Differs(Enum):
     CONTEXT = "context"
     STATE = "state"
     NAME = "name"
-
-
-def refused(reason: Reject | None, where: str) -> bool:
-    """Whether a check refused, noting its reason where DEBUG is on."""
-    if reason is None:
-        return False
-    LEGALITY.debug("%s: %s (%s)", where, reason.name, reason.kind)
-    return True
 
 
 def failure_escapes(state: dict[str, object], values: object) -> Reject | None:
@@ -356,20 +343,18 @@ def read_at_most_once(codes: list[str], name: str) -> Reject | None:
 
 
 def resolve_reads(
-    assign: dict[str, object], codes: list[str] | None, where: str
-) -> dict[str, Expr] | None:
+    assign: dict[str, object], codes: list[str] | None
+) -> dict[str, Expr] | Reject:
     """The values an Assign gives the variables code reads, each as the
     expression to read in its place, as assigned_value says; of every name
-    it assigns without codes. None, noted as refused, where one is no one
-    expression."""
+    it assigns without codes. Refused where one is no one expression."""
     reads = None if codes is None else {r for c in codes for r in names_read(c)}
     found = {
         n: assigned_value(v) for n, v in assign.items() if reads is None or n in reads
     }
     values = {n: v for n, v in found.items() if v is not None}
     if len(values) < len(found):
-        refused(Reject.UNRESOLVED_READ, where)
-        return None
+        return Reject.UNRESOLVED_READ
     return values
 
 

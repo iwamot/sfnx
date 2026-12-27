@@ -12,7 +12,7 @@ from botocore.exceptions import DataNotFoundError
 from botocore.session import Session
 from footfault import Failure, Patch, Result, check, run
 
-from sfnx import integrations
+from sfnx import integrations_service
 from sfnx.cli import main, write
 
 DENIED = Failure(PermissionError(errno.EACCES, "Permission denied", "the file"))
@@ -129,10 +129,10 @@ def pay(input):
 
 def forget_the_models() -> None:
     for cached in [
-        integrations.integration,
-        integrations.session,
-        integrations.services,
-        integrations.service_ids,
+        integrations_service.integration,
+        integrations_service.session,
+        integrations_service.services,
+        integrations_service.service_ids,
     ]:
         cached.cache_clear()
 

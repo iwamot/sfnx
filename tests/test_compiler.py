@@ -39,6 +39,7 @@ from sfnx.compiler import (
     each_expression,
     emitted,
     ended,
+    ends_as_it_returns,
     evaluated_on_each_way,
     excepted,
     flags,
@@ -69,20 +70,24 @@ from sfnx.compiler import (
     reaching,
     reaching_of,
     read_after,
+    read_after_a_call,
     read_as_values,
     read_assigned,
     read_both,
     read_into_transition,
-    read_what_it_assigns,
     reads_at_start,
+    refused,
     rename_states,
     renamed,
     replaceable,
     reraises,
+    returned,
     run_round,
     same_tries,
     scope_states,
     shorter,
+    snapshot,
+    start_values,
     starting,
     stored,
     traced,
@@ -91,9 +96,9 @@ from sfnx.compiler import (
 from sfnx.diagnostics import CompileError
 from sfnx.expressions import Expr, expression, literal
 from sfnx.jsontypes import NUMBER, STRING, of
-from sfnx.legality import expressions_in
+from sfnx.legality import BLANKET, PROOF, Reject, expressions_in
 from sfnx.module import module
-from tests.machines import machine
+from tests.machines import INPUT, machine
 
 
 def parsed(code: str) -> ast.expr:
@@ -794,7 +799,7 @@ def test_an_assign_read_into_a_transition_gives_what_the_two_gave():
     for first, second in itertools.product(FIRST, SECOND):
         current, assign = template(first), template(second)
         found = read_into_transition(assign, current)
-        assert found is not None and list(found) == list(assign)
+        assert isinstance(found, dict) and list(found) == list(assign)
         each = assigning(assign, assigning(current, HELD))
         assert assigning({**current, **found}, HELD) == each
 
@@ -809,6 +814,7 @@ def test_a_way_with_the_assignments_of_a_pass_gives_what_the_two_gave():
             # A value assigned again and read by the Pass may be undefined
             # there without failing, so the way does not hold the Pass.
             if found is not None:
+                assert not isinstance(found, Reject)
                 assert assigning(found, HELD) == each
             assert holder["Assign"] is current
         taken = way_assign({"Next": "p"}, {"Type": "Pass"}, assign, codes)
@@ -823,35 +829,32 @@ def test_a_return_that_reads_what_a_state_assigns_gives_what_it_gave():
             state: dict[str, object] = {"Type": "Task", "Assign": assign}
             codes = expressions_in({"Output": output})
             expected = testing.evaluate(code, assigning(assign, HELD), {})
-            for found in [
-                read_assigned(state, output, codes),
-                read_what_it_assigns(state, output, codes),
-            ]:
-                assert found is not None
-                assert testing.value(emitted(found), HELD, {}) == expected
+            assert ends_as_it_returns(state, output, codes) is None
+            found = read_assigned(state, output, codes)
+            assert not isinstance(found, Reject)
+            assert testing.value(emitted(found), HELD, {}) == expected
 
 
 def test_a_return_that_cannot_be_read_in_a_state_stays_out():
     random_ = {"Type": "Task", "Assign": template({"a": "$random()"})}
     plain = {"Type": "Task", "Assign": template({"a": "$p"})}
-    for state, code in [
-        (random_, "$a"),
-        (plain, "($p := 1; $a + $p)"),
+    for state, code, reason in [
+        (random_, "$a", Reject.CHANGES_EVALUATION_COUNT),
+        (plain, "($p := 1; $a + $p)", Reject.NAME_CAPTURE),
     ]:
         output = from_asl(f"{{% {code} %}}")
         codes = expressions_in({"Output": output})
-        assert read_assigned(state, output, codes) is None
-        assert read_what_it_assigns(state, output, codes) is None
+        assert read_assigned(state, output, codes) is reason
     # The state's own $states is not the return's, and its Catch would take
     # a failure of the return.
     caught = {**plain, "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "x"}]}
-    for state, code in [
-        (plain, "$states.input"),
-        (plain, "$eval('1')"),
-        (caught, "1/$a"),
+    for state, code, reason in [
+        (plain, "$states.input", Reject.STATE_CONTEXT_CHANGES),
+        (plain, "$eval('1')", Reject.DEPENDENCIES_UNKNOWN),
+        (caught, "1/$a", Reject.HANDLER_TAKES_FAILURE),
     ]:
         output = from_asl(f"{{% {code} %}}")
-        assert read_what_it_assigns(state, output, [code]) is None
+        assert ends_as_it_returns(state, output, [code]) is reason
 
 
 @pytest.mark.parametrize(
@@ -862,11 +865,11 @@ def test_a_return_that_cannot_be_read_in_a_state_stays_out():
         # The new value evaluates the way's in its place.
         ("$random()", "$t + 1", {"t": "{% ($random()) + 1 %}"}),
         # Read twice, it would be drawn twice.
-        ("$random()", "[$t, $t]", None),
+        ("$random()", "[$t, $t]", Reject.CHANGES_EVALUATION_COUNT),
         # Undefined, it would pass through $type() where the way fails.
         ("$states.context.Execution.Input.t", "$type($t)", None),
         # A string that spells the name keeps the Pass.
-        ("$random()", "$t & '$t'", None),
+        ("$random()", "$t & '$t'", Reject.NAME_CAPTURE),
     ],
 )
 def test_a_way_evaluates_a_value_as_often_as_before(way, then, taken):
@@ -885,7 +888,10 @@ def test_a_way_whose_failure_is_caught_holds_only_what_cannot_fail():
         holder["Catch"] = [{"ErrorEquals": [errors], "Next": "x"}]
         assign = template({"t": "10 / $d"})
         found = way_assign(holder, holder, assign, expressions_in(assign))
-        assert emitted(found) == (None if errors == "States.ALL" else emitted(assign))
+        if errors == "States.ALL":
+            assert found is Reject.HANDLER_TAKES_FAILURE
+        else:
+            assert emitted(found) == emitted(assign)
         assert way_assign(holder, holder, {"t": 1}, []) == {"t": 1}
 
 
@@ -908,8 +914,12 @@ def test_a_transition_reads_a_random_value_once():
     drawn = template({"n": "$random()"})
     found = read_into_transition(template({"n": "$n + 1"}), drawn)
     assert emitted(found) == {"n": "{% ($random()) + 1 %}"}
-    for assign in [{"m": "$n + 1"}, {"n": "[$n, $n]"}, {"n": "'$n' & $n"}]:
-        assert read_into_transition(template(assign), drawn) is None
+    for assign, reason in [
+        ({"m": "$n + 1"}, Reject.CHANGES_EVALUATION_COUNT),
+        ({"n": "[$n, $n]"}, Reject.CHANGES_EVALUATION_COUNT),
+        ({"n": "'$n' & $n"}, Reject.NAME_CAPTURE),
+    ]:
+        assert read_into_transition(template(assign), drawn) is reason
 
 
 def test_a_choice_that_reads_values_in_place_goes_where_it_went():
@@ -933,7 +943,7 @@ def test_a_choice_that_reads_values_in_place_goes_where_it_went():
         }
         held = assigning(values, HELD)
         found = read_as_values(from_asl(choice), values)
-        assert found is not None
+        assert isinstance(found, tuple)
         rules, default, own = found
         assert default == "z"
         for rule, given in zip(rules, choice["Choices"], strict=True):
@@ -945,20 +955,24 @@ def test_a_choice_that_reads_values_in_place_goes_where_it_went():
 
 
 @pytest.mark.parametrize(
-    "condition, values",
+    "condition, values, reason",
     [
         # What names its state, changes on evaluation, or binds a name read.
-        ("$states.context.State.Name = 'x' and $a", {"a": "$x"}),
-        ("$a > 1", {"a": "$random()"}),
-        ("($a := 1; $a > $b)", {"a": "$x", "b": "$y"}),
+        (
+            "$states.context.State.Name = 'x' and $a",
+            {"a": "$x"},
+            Reject.STATE_NAME_READ,
+        ),
+        ("$a > 1", {"a": "$random()"}, Reject.CHANGES_EVALUATION_COUNT),
+        ("($a := 1; $a > $b)", {"a": "$x", "b": "$y"}, Reject.NAME_CAPTURE),
     ],
 )
-def test_a_choice_that_would_read_a_value_otherwise_is_left(condition, values):
+def test_a_choice_that_would_read_a_value_otherwise_is_left(condition, values, reason):
     rule = {"Condition": f"{{% {condition} %}}", "Next": "n"}
     rule |= {"Assign": {"c": "{% $a %}"}}
     choice = from_asl({"Type": "Choice", "Choices": [rule], "Default": "d"})
     assert isinstance(choice, dict)
-    assert read_as_values(choice, template(values)) is None
+    assert read_as_values(choice, template(values)) is reason
 
 
 def test_a_random_value_goes_in_a_choice_that_reads_it_once_on_each_way():
@@ -987,6 +1001,180 @@ def test_a_random_value_goes_in_a_choice_that_reads_it_once_on_each_way():
         on_default = in_test + (not own_again)
         reason = evaluated_on_each_way(choice, values, used)
         assert (reason is None) is (on_rule <= 1 and on_default <= 1)
+
+
+CALLING = ["$a", "$a + $b", "$a * $a", "$p", "7", "[$a, $q]"]
+
+
+def test_what_follows_a_call_reads_in_it_as_it_read_after_it():
+    for first, one, kind in itertools.product(FIRST, CALLING, ["Pass", "Succeed"]):
+        task: dict[str, object] = {"Type": "Task", "Assign": template(first)}
+        fields = {
+            "Pass": {"Comment": "$a", "Assign": template({"c": one}), "Next": "n"},
+            "Succeed": {"Output": template({"c": one})["c"]},
+        }
+        following: dict[str, object] = {"Type": kind, **fields[kind]}
+        found = read_after_a_call(task, following)
+        assert isinstance(found, dict) and list(found) == list(following)
+        held = assigning(template(first), HELD)
+        for key, given in following.items():
+            if key in {"Assign", "Output"}:
+                assert testing.value(emitted(found[key]), HELD, {}) == testing.value(
+                    emitted(given), held, {}
+                )
+            else:
+                assert found[key] == given
+
+
+@pytest.mark.parametrize(
+    "assigned, code, reason",
+    [
+        ("1", "$states.input", Reject.STATE_CONTEXT_CHANGES),
+        ("$q + 1", "($q := 2; $a + $q)", Reject.NAME_CAPTURE),
+        # The state's Assign evaluates it as well.
+        ("$random()", "$a", Reject.CHANGES_EVALUATION_COUNT),
+    ],
+)
+def test_what_would_read_otherwise_in_a_call_stays_after_it(assigned, code, reason):
+    task: dict[str, object] = {"Type": "Task", "Assign": template({"a": assigned})}
+    following = from_asl({"Type": "Succeed", "Output": f"{{% {code} %}}"})
+    assert isinstance(following, dict)
+    assert read_after_a_call(task, following) is reason
+
+
+def test_a_pass_and_the_return_after_it_give_what_the_one_return_gives():
+    for first, one in itertools.product(FIRST, CALLING):
+        state: dict[str, object] = {"Type": "Pass", "Assign": template(first)}
+        ending = from_asl({"Type": "Succeed", "Output": f"{{% {one} %}}"})
+        assert isinstance(ending, dict)
+        found = returned(state, ending)
+        # A value that may be undefined is one the return fails with, not one
+        # it does not read, or an array leaves out.
+        if any(
+            code != "1" and (f"${name}" not in one or one.startswith("["))
+            for name, code in first.items()
+        ):
+            assert found is Reject.DROPS_FAILURE
+            continue
+        assert isinstance(found, dict)
+        assert list(found) == ["Type", "Output"]
+        held = assigning(template(first), HELD)
+        assert testing.value(emitted(found["Output"]), HELD, {}) == testing.value(
+            emitted(ending["Output"]), held, {}
+        )
+
+
+def test_a_return_in_place_of_a_pass_has_the_comments_of_both():
+    for one, other in itertools.product([None, "one"], [None, "other"]):
+        state: dict[str, object] = {"Type": "Pass", "Assign": {"a": 1}, "Comment": one}
+        ending: dict[str, object] = {"Type": "Succeed", "Output": 2, "Comment": other}
+        found = returned(state, ending)
+        assert isinstance(found, dict)
+        text = "\n".join(part for part in [one, other] if part)
+        assert found.get("Comment") == (text or None)
+        assert ("Comment" in found) == bool(text)
+
+
+@pytest.mark.parametrize(
+    "assigned, code, reason",
+    [
+        ("1", "$states.context.State.Name", Reject.STATE_NAME_READ),
+        ("$states.context.State.EnteredTime", "$a", Reject.STATE_CONTEXT_CHANGES),
+        ("$random()", "[$a, $a]", Reject.CHANGES_EVALUATION_COUNT),
+        ("1", "$a & '$a'", Reject.NAME_CAPTURE),
+        ("1 / $d", "$p ? $a : 1", Reject.DROPS_FAILURE),
+    ],
+)
+def test_a_return_that_would_give_otherwise_stays_after_its_pass(
+    assigned, code, reason
+):
+    state: dict[str, object] = {"Type": "Pass", "Assign": template({"a": assigned})}
+    ending = from_asl({"Type": "Succeed", "Output": f"{{% {code} %}}"})
+    assert isinstance(ending, dict)
+    assert returned(state, ending) is reason
+
+
+def starting_with(
+    assign: dict[str, object], second: dict[str, object], **others: dict[str, object]
+) -> dict[str, object]:
+    """A machine whose first state is a Pass that assigns assign, then second."""
+    states = {
+        "start": {"Type": "Pass", "Assign": assign, "Next": "second"},
+        "second": second,
+        **others,
+    }
+    read = from_asl({"StartAt": "start", "States": states})
+    assert isinstance(read, dict)
+    return read
+
+
+def test_the_values_of_a_start_go_where_the_next_state_can_assign_them():
+    end: dict[str, object] = {"Type": "Succeed", "Output": 1}
+    written: dict[str, object] = {"a": 1, "b": "text"}
+    failing: dict[str, object] = {"a": f"{{% {INPUT}.n %}}"}
+    caught = {"Catch": [{"ErrorEquals": ["States.ALL"], "Next": "end"}]}
+    rule = {"Condition": True, "Next": "end"}
+    # Each state, with the parts of it that assign, and what a value that may
+    # fail gives: the parts too, a refusal, or nothing said.
+    seconds: list[tuple[dict[str, object], int, object]] = [
+        ({"Type": "Choice", "Choices": [rule, rule], "Default": "end"}, 3, tuple),
+        ({"Type": "Wait", "Seconds": 1, "Next": "end"}, 1, tuple),
+        ({"Type": "Task", "Next": "end"}, 1, tuple),
+        ({"Type": "Task", "Next": "end", **caught}, 2, Reject.HANDLER_TAKES_FAILURE),
+        ({"Type": "Parallel", "Branches": [], "Next": "end"}, 1, None),
+        ({"Type": "Map", "ItemProcessor": {}, "Next": "end", **caught}, 2, None),
+        (end, 0, None),
+        ({"Type": "Fail", "Error": "x"}, 0, None),
+    ]
+    for (second, parts, otherwise), assign in itertools.product(
+        seconds, [written, failing]
+    ):
+        definition = starting_with(assign, second, end=end)
+        before = snapshot(definition)
+        found = start_values(definition)
+        assert snapshot(definition) == before
+        if assign is failing and otherwise is not tuple:
+            assert found is otherwise
+            continue
+        assert isinstance(found, tuple)
+        values, kept = found
+        assert list(values) == list(kept) == list(assign)
+        assert all(held == list(range(parts)) for held in kept.values())
+        for name, value in values.items():
+            states = {"context": {"Execution": {"Input": {"n": 4}}}}
+            given = testing.value(emitted(assign[name]), {}, states)
+            assert testing.evaluate(value.code, {}, states) == given
+
+
+def test_a_start_that_is_led_back_to_or_shares_its_next_state_stays():
+    wait: dict[str, object] = {"Type": "Wait", "Seconds": 1, "Next": "end"}
+    end: dict[str, object] = {"Type": "Succeed", "Output": 1}
+    again: dict[str, object] = {"Type": "Wait", "Seconds": 1, "Next": "start"}
+    other: dict[str, object] = {"Type": "Wait", "Seconds": 1, "Next": "second"}
+    for definition in [
+        starting_with({"a": 1}, again),
+        starting_with({"a": 1}, wait, end=end, other=other),
+        starting_with({}, wait, end=end),
+        starting_with({"a": "{% $eval('1') %}"}, wait, end=end),
+        {"StartAt": "end", "States": {"end": end}},
+    ]:
+        assert start_values(definition) is None
+
+
+@pytest.mark.parametrize(
+    "value, seconds, reason",
+    [
+        ("$states.context.State.Name", "1", Reject.STATE_CONTEXT_CHANGES),
+        ("1", "($a := 2; $a)", Reject.NAME_CAPTURE),
+        ("$random()", "$a + $a", Reject.CHANGES_EVALUATION_COUNT),
+    ],
+)
+def test_a_start_whose_values_would_be_others_stays(value, seconds, reason):
+    wait: dict[str, object] = {"Type": "Wait", "Seconds": f"{{% {seconds} %}}"}
+    wait["Next"] = "end"
+    end: dict[str, object] = {"Type": "Succeed", "Output": 1}
+    definition = starting_with({"a": f"{{% {value} %}}"}, wait, end=end)
+    assert start_values(definition) is reason
 
 
 # The reads the passes are checked by.
@@ -1216,6 +1404,16 @@ def test_a_pass_is_logged_at_debug_where_it_changes_a_definition(caplog, move, l
         assert [r.getMessage().split("\n")[0] for r in caplog.records] == (
             ["join_the_task"] if shown else []
         )
+
+
+def test_a_refusal_is_noted_with_its_kind(caplog):
+    caplog.set_level(logging.DEBUG, "sfnx.legality")
+    assert not refused(None, "nowhere")
+    assert caplog.text == ""
+    for reason in Reject:
+        assert reason.kind in {PROOF, BLANKET}
+        assert refused(reason, "here")
+        assert f"here: {reason.name} ({reason.kind})" in caplog.text
 
 
 # Scopes in scopes.

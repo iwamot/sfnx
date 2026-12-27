@@ -6,7 +6,8 @@ import difflib
 from collections.abc import Callable
 
 from sfnx.diagnostics import CompileError
-from sfnx.integrations import ResourceError, sdk_error
+from sfnx.integrations import ResourceError
+from sfnx.integrations_service import sdk_error
 from sfnx.module import Module, qualified
 
 # The errors Step Functions reports in JSONata workflows that a Retry or Catch

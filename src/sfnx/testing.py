@@ -779,8 +779,11 @@ def random_number(*args: object) -> float:
     that is not a number fails (measured)."""
     at_most("random", args, 1)
     seed = args[0] if args else None
-    if seed is None:
-        return Functions.random()
+    return Functions.random() if seed is None else seeded_number(seed)
+
+
+def seeded_number(seed: object) -> float:
+    """The number from 0 up to 1 that $random gives for a seed."""
     if not is_number(seed):
         raise mismatch("random", 1)
     bits = hashlib.sha256(repr(float(seed)).encode()).digest()[:7]
@@ -968,14 +971,19 @@ def millis(*args: object) -> int:
 
 
 def now(*args: object) -> str:
-    """$now(): the time in UTC to the millisecond, as Step Functions gives it,
-    or written with the picture string and timezone given, which jsonata-python
-    formats the way Step Functions does (measured)."""
+    """$now(), of the time it is."""
+    return moment_text(datetime.now(UTC), *args)
+
+
+def moment_text(moment: datetime, *args: object) -> str:
+    """What $now() gives at a moment in UTC: the time to the millisecond, as
+    Step Functions gives it, or written with the picture string and timezone
+    given, which jsonata-python formats the way Step Functions does
+    (measured)."""
     at_most("now", args, 2)
     picture = args[0] if args else None
     if picture is not None and not isinstance(picture, str):
         raise mismatch("now", 1)
-    moment = datetime.now(UTC)
     if picture is None:
         return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     written = Functions.datetime_from_millis(

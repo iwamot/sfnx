@@ -3,12 +3,9 @@ the states, the values and the codes that differ in what the check asks."""
 
 import copy
 import itertools
-import logging
 
 from sfnx.expressions import expression, literal
 from sfnx.legality import (
-    BLANKET,
-    PROOF,
     Differs,
     Field,
     Read,
@@ -27,7 +24,6 @@ from sfnx.legality import (
     may_fold,
     read_at_most_once,
     reads_as,
-    refused,
     resolve_reads,
     retries_evaluation,
     takes_evaluation,
@@ -295,12 +291,14 @@ def test_the_values_code_reads_are_those_of_the_names_it_reads():
     codes = {"$a": {"a"}, "$b": {"b"}, "$c": {"c"}, "'$a'": set(), "$z": set()}
     for one, other in itertools.product(codes, repeat=2):
         reads = codes[one] | codes[other]
-        found = resolve_reads(assign, [one, other], "here")
-        assert (found is None) == ("c" in reads)
-        assert found is None or found.keys() == reads
-    assert resolve_reads(assign, None, "here") is None
-    everything = resolve_reads({"a": SAFE, "b": 1}, None, "here")
-    assert everything is not None and everything.keys() == {"a", "b"}
+        found = resolve_reads(assign, [one, other])
+        if "c" in reads:
+            assert found is Reject.UNRESOLVED_READ
+        else:
+            assert isinstance(found, dict) and found.keys() == reads
+    assert resolve_reads(assign, None) is Reject.UNRESOLVED_READ
+    everything = resolve_reads({"a": SAFE, "b": 1}, None)
+    assert isinstance(everything, dict) and everything.keys() == {"a", "b"}
     assert assign == given
 
 
@@ -353,13 +351,3 @@ def test_every_expression_in_a_state_is_found_but_none_in_its_comment():
             ({"Output": expression(one)}, [f" {one} "]),
         ]:
             assert expressions_in(state) == found
-
-
-def test_a_refusal_is_noted_with_its_kind(caplog):
-    caplog.set_level(logging.DEBUG, "sfnx.legality")
-    assert not refused(None, "nowhere")
-    assert caplog.text == ""
-    for reason in Reject:
-        assert reason.kind in {PROOF, BLANKET}
-        assert refused(reason, "here")
-        assert f"here: {reason.name} ({reason.kind})" in caplog.text

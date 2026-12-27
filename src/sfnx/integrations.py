@@ -1,14 +1,13 @@
-"""What a Task resource ARN calls, and what botocore knows about it."""
+"""What a Task resource ARN calls, and what a botocore model of a service says
+about it."""
 
 import difflib
 import keyword
 import re
 import string
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from functools import cache
 
-import botocore.session
 from botocore import xform_name
 from botocore.model import (
     ListShape,
@@ -109,8 +108,20 @@ class Integration:
     arguments: Type | None = None
 
 
-@cache
-def integration(resource: str) -> Integration:
+@dataclass(frozen=True)
+class Operation:
+    """An operation of a service, as the ARN of an SDK or an optimized
+    integration names it."""
+
+    kind: str
+    service: str
+    action: str
+    pattern: str
+
+
+def called(resource: str) -> Integration | Operation:
+    """What a resource ARN calls: an operation, whose model says the rest, or
+    an integration with nothing more to look up."""
     if "${" in resource:
         # A definition substitution, filled in when the machine is deployed.
         return Integration("substituted", "task")
@@ -120,17 +131,8 @@ def integration(resource: str) -> Integration:
             raise ResourceError(
                 f"SDK integrations support only .waitForTaskToken, not {pattern}"
             )
-        model = sdk_service(service, f"arn:aws:states:::aws-sdk:{{}}:{action}")
-        operation = find_operation(service, model, action)
-        return Integration(
-            "sdk",
-            action,
-            pattern,
-            required(operation, sdk_member),
-            arguments(operation, sdk_member),
-            shape_type(operation.output_shape, 0, sdk_member) if not pattern else None,
-            shape_type(operation.input_shape, 0, sdk_member),
-        )
+        check_service_name(service, f"arn:aws:states:::aws-sdk:{{}}:{action}")
+        return Operation("sdk", service, action, pattern)
     if HTTP.fullmatch(resource):
         return Integration(
             "http", "invoke", "", HTTP_REQUIRED, HTTP_ARGUMENTS, HTTP_RESULT
@@ -142,23 +144,7 @@ def integration(resource: str) -> Integration:
                 f"{pattern} is not an integration pattern; use .sync, .sync:2 "
                 "or .waitForTaskToken"
             )
-        model = service_model(service)
-        operations = operation_names(model) if model else {}
-        if model is None or action not in operations:
-            # Optimized integrations with actions of their own, such as
-            # apigateway:invoke, have nothing in botocore to check against.
-            return Integration("optimized", action, pattern)
-        operation = model.operation_model(operations[action])
-        result = shape_type(operation.output_shape, 0, pascal) if not pattern else None
-        return Integration(
-            "optimized",
-            action,
-            pattern,
-            required(operation, pascal),
-            arguments(operation, pascal),
-            result,
-            shape_type(operation.input_shape, 0, pascal),
-        )
+        return Operation("optimized", service, action, pattern)
     if match := ACTIVITY.fullmatch(resource):
         return Integration("activity", match.group(1))
     if match := FUNCTION.fullmatch(resource):
@@ -170,24 +156,75 @@ def integration(resource: str) -> Integration:
     )
 
 
-def sdk_service(service: str, spelling: str) -> ServiceModel:
-    """The model of an SDK integration's service, named as its ARN names it.
+def integration_of(
+    kind: str,
+    model: ServiceModel,
+    name: str,
+    action: str,
+    pattern: str,
+) -> Integration:
+    """An SDK or an optimized integration with an operation of a service, whose
+    model names the operation name."""
+    operation = model.operation_model(name)
+    spell = sdk_member if kind == "sdk" else pascal
+    return Integration(
+        kind,
+        action,
+        pattern,
+        required(operation, spell),
+        arguments(operation, spell),
+        # With a pattern, the Task gives back another result than the call's.
+        shape_type(operation.output_shape, 0, spell) if not pattern else None,
+        shape_type(operation.input_shape, 0, spell),
+    )
+
+
+def sdk_integration(
+    service: str, model: ServiceModel, action: str, pattern: str
+) -> Integration:
+    names = operation_names(model)
+    if action not in names:
+        raise ResourceError(
+            f"{service} has no API action {action}{near(action, names)}"
+        )
+    return integration_of("sdk", model, names[action], action, pattern)
+
+
+def optimized_integration(
+    model: ServiceModel | None, action: str, pattern: str
+) -> Integration:
+    """An optimized integration, whose service has the model, if any."""
+    names = operation_names(model) if model else {}
+    if model is None or action not in names:
+        # Optimized integrations with actions of their own, such as
+        # apigateway:invoke, have nothing in botocore to check against.
+        return Integration("optimized", action, pattern)
+    return integration_of("optimized", model, names[action], action, pattern)
+
+
+def near(name: str, names: Iterable[str]) -> str:
+    """The names a wrong one may stand for, as the end of its message."""
+    close = difflib.get_close_matches(name, names, n=3)
+    return f"; did you mean {' or '.join(close)}?" if close else ""
+
+
+def no_service(service: str, names: Iterable[str]) -> ResourceError:
+    """The error for a service that is none of names."""
+    return ResourceError(
+        f"no AWS SDK service is named {service}{near(service, sorted(names))} (the "
+        "name is lowercase without hyphens, such as dynamodb; a service newer "
+        "than the installed botocore needs an update)"
+    )
+
+
+def check_service_name(service: str, spelling: str) -> None:
+    """Refuse a name of botocore's that SDK integrations spell otherwise.
     spelling is how the name is written, with {} for the service."""
     if service in RENAMED:
         raise ResourceError(
             f"SDK integrations name the service {RENAMED[service]}, not "
             f"{service}: {spelling.format(RENAMED[service])}"
         )
-    model = service_model(service)
-    if model is None:
-        close = difflib.get_close_matches(service, sorted(services()), n=3)
-        hint = f"; did you mean {' or '.join(close)}?" if close else ""
-        raise ResourceError(
-            f"no AWS SDK service is named {service}{hint} (the name is "
-            "lowercase without hyphens, such as dynamodb; a service newer "
-            "than the installed botocore needs an update)"
-        )
-    return model
 
 
 def arn_service(name: str) -> str:
@@ -198,42 +235,50 @@ def arn_service(name: str) -> str:
     return name
 
 
-def operation_resource(kind: str, service: str, operation: str) -> str:
-    """The resource ARN of aws.sdk.<service>.<operation>(...) or
-    aws.optimized.<service>.<operation>(...). An SDK integration's operation
-    is botocore's snake_case name for its action; an optimized integration has
-    no model to look one up in, so its words are joined in camelCase."""
-    service = arn_service(service)
-    if kind == "optimized":
-        if not (
-            re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", service)
-            and re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", operation)
-        ):
-            raise ResourceError(
-                "an optimized integration is aws.optimized.<service>.<operation> "
-                "in lowercase, with _ between words and for a hyphen: "
-                "aws.optimized.states.start_execution"
-            )
-        head, *rest = operation.split("_")
-        action = head + "".join(word.capitalize() for word in rest)
-        return f"arn:aws:states:::{service.replace('_', '-')}:{action}"
-    model = sdk_service(service, f"aws.sdk.{{}}.{operation}(...)")
+def sdk_service_name(name: str, rest: str) -> str:
+    """The service of aws.sdk.<name>.<rest>, as its ARN names it."""
+    service = arn_service(name)
+    check_service_name(service, f"aws.sdk.{{}}.{rest}")
+    return service
+
+
+def optimized_resource(service: str, operation: str) -> str:
+    """The resource ARN of aws.optimized.<service>.<operation>(...), the
+    service as arn_service gives it. There is no model to look the operation up
+    in, so its words are joined in camelCase."""
+    if not (
+        re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", service)
+        and re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", operation)
+    ):
+        raise ResourceError(
+            "an optimized integration is aws.optimized.<service>.<operation> "
+            "in lowercase, with _ between words and for a hyphen: "
+            "aws.optimized.states.start_execution"
+        )
+    head, *rest = operation.split("_")
+    action = head + "".join(word.capitalize() for word in rest)
+    return f"arn:aws:states:::{service.replace('_', '-')}:{action}"
+
+
+def sdk_resource(service: str, model: ServiceModel, operation: str) -> str:
+    """The resource ARN of aws.sdk.<service>.<operation>(...), the service as
+    arn_service gives it and the operation as botocore's snake_case name for
+    its action."""
     operations = {xform_name(name): name for name in model.operation_names}
     if operation not in operations:
-        close = difflib.get_close_matches(operation, sorted(operations), n=3)
-        hint = f"; did you mean {' or '.join(close)}?" if close else ""
-        raise ResourceError(f"{service} has no operation {operation}{hint}")
+        raise ResourceError(
+            f"{service} has no operation {operation}"
+            f"{near(operation, sorted(operations))}"
+        )
     action = operations[operation]
     return f"arn:aws:states:::aws-sdk:{service}:{action[0].lower()}{action[1:]}"
 
 
-def sdk_error(service: str, name: str) -> str:
+def java_error(service: str, model: ServiceModel, name: str) -> str:
     """The error name an SDK integration reports for an exception of its
     service, such as DynamoDb.ConditionalCheckFailedException: the class the
     AWS SDK for Java gives it, after the service's name in that SDK. An error
     the model does not list is the service's own, DynamoDb.DynamoDbException."""
-    service = arn_service(service)
-    model = sdk_service(service, f"aws.sdk.{{}}.errors.{name}")
     prefix = java_service_name(model.service_id)
     renamed = JAVA_RENAMED_ERRORS.get(model.service_name, {})
     names = {
@@ -241,9 +286,7 @@ def sdk_error(service: str, name: str) -> str:
         for shape in model.error_shapes
     } | {prefix + "Exception"}
     if name not in names:
-        close = difflib.get_close_matches(name, sorted(names), n=3)
-        hint = f"; did you mean {' or '.join(close)}?" if close else ""
-        raise ResourceError(f"{service} has no error {name}{hint}")
+        raise ResourceError(f"{service} has no error {name}{near(name, sorted(names))}")
     return f"{prefix}.{name}"
 
 
@@ -300,48 +343,8 @@ def java_exception_name(shape: str, service: str) -> str:
     return "Default" + name if name == service + "Exception" else name
 
 
-@cache
-def session() -> botocore.session.Session:
-    return botocore.session.get_session()
-
-
-@cache
-def services() -> dict[str, str]:
-    names = session().get_available_services()
-    index = {name.replace("-", ""): name for name in names}
-    return {**index, **SERVICES}
-
-
-@cache
-def service_ids() -> dict[str, str]:
-    """Services by their service ID, the name the SDK for Java derives its own
-    from. Loading every model is slow, so this is only for names not known
-    otherwise."""
-    index = {}
-    for name in session().get_available_services():
-        service_id = session().get_service_model(name).service_id
-        key = re.sub(r"[^a-z0-9]", "", service_id.lower())
-        index[key] = name
-        index[key.removesuffix("service")] = name
-    return index
-
-
-def service_model(service: str) -> ServiceModel | None:
-    name = services().get(service) or service_ids().get(service)
-    return session().get_service_model(name) if name else None
-
-
 def operation_names(model: ServiceModel) -> dict[str, str]:
     return {name[0].lower() + name[1:]: name for name in model.operation_names}
-
-
-def find_operation(service: str, model: ServiceModel, action: str) -> OperationModel:
-    names = operation_names(model)
-    if action not in names:
-        close = difflib.get_close_matches(action, names, n=3)
-        hint = f"; did you mean {' or '.join(close)}?" if close else ""
-        raise ResourceError(f"{service} has no API action {action}{hint}")
-    return model.operation_model(names[action])
 
 
 def pascal(member: str) -> str:
