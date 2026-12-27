@@ -936,6 +936,7 @@ def mapped(mode: str) -> dict:
     [
         (output("{% (1 %}"), r"a.Output: \(1 does not parse"),
         (output("{% 1e400 %}"), "a.Output: 1e400 does not parse"),
+        (output("{% 1 /* c %}"), r"a.Output: 1 /\* c does not parse"),
         (output({"k": ["{% (1 %}"]}), "a.Output: .* does not parse"),
         (
             states("a", a=ends({"Type": "Pass", "Assign": {"Comment": "{% (1 %}"}})),

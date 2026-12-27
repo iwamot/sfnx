@@ -103,9 +103,16 @@ def fields(head: Parser.Symbol, steps: list[Parser.Symbol]) -> tuple[str, ...]:
 def tree_of(code: str) -> Parser.Symbol | None:
     """The syntax tree of the code, or None where the parser cannot read it."""
     try:
-        return Parser().parse(code)
-    except JException:
+        return Parser().parse(readable(code))
+    except (JException, IndexError):
         return None
+
+
+def readable(code: str) -> str:
+    """The code as jsonata-python can read it: with a space at its end, as it
+    looks for a character after a comment and raises IndexError where the
+    code ends with one. It raises that too for a comment never closed."""
+    return f"{code} "
 
 
 def filtered(node: Parser.Symbol) -> bool:
@@ -665,7 +672,7 @@ def evaluated(code: str) -> tuple[bool, str]:
     ):
         return False, ""
     try:
-        value = jsonata.Jsonata(code).evaluate(None)
+        value = jsonata.Jsonata(readable(code)).evaluate(None)
     except (JException, ArithmeticError, TypeError, ValueError):
         return False, ""
     if not representable(value):

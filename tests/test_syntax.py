@@ -1,4 +1,5 @@
 import math
+from itertools import product
 
 import pytest
 
@@ -32,6 +33,7 @@ from sfnx.syntax import (
     sensitivity,
     strictness,
     stronger_numeric_test,
+    tree_of,
     unsupported_reference,
 )
 
@@ -644,3 +646,26 @@ def test_the_stricter_numeric_condition_is_written_as_it_was(first, second, expe
 )
 def test_other_conditions_keep_both_tests(first, second):
     assert stronger_numeric_test(first, second) is None
+
+
+# A comment says nothing, wherever it stands and the code ends.
+@pytest.mark.parametrize(
+    "code, comment, end",
+    list(
+        product(
+            ["1", "$x.k", "'a' & $b", "$count([1, 2])", "($v := 1; $v)", "/a/"],
+            ["/* c */", "/**/", "/* c */ /* d */", "/* / * \n */"],
+            ["", " ", "\n"],
+        )
+    ),
+)
+def test_a_comment_leaves_the_tree_as_it_is(code: str, comment: str, end: str):
+    assert same_code(f"{code} {comment}{end}", code)
+    assert same_code(f"{comment} {code}{end}", code)
+
+
+@pytest.mark.parametrize(
+    "code", ["1 /*", "1 /* c", "1 /* c *", "/* c */", "/*", "1 /", ""]
+)
+def test_a_comment_never_closed_or_alone_has_no_tree(code: str):
+    assert tree_of(code) is None
