@@ -79,11 +79,6 @@ DEFINITION = {
     },
 }
 WHOLE = {"branches": ["left", "right"], "result": "last", "at": "then"}
-NOW = {
-    "QueryLanguage": "JSONata",
-    "StartAt": "s",
-    "States": {"s": {"Type": "Succeed", "Output": "{% $now() %}"}},
-}
 
 
 class Given:
@@ -198,7 +193,7 @@ def test_a_failed_task_is_retried_caught_or_ends_the_run():
                 assert result.raised is failure.effect
 
     def the_functions_are_replaced_for_the_run_only(result: Ran) -> None:
-        assert testing.run(NOW, {}).output != "then"
+        assert testing.evaluate("$now()", {}, {}) != "then"
 
     check(
         run(
