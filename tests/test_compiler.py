@@ -471,18 +471,6 @@ def test_the_names_of_a_function_are_told_apart_as_python_does():
     assert global_names(node) == {"g", "k", "m", "n", "s", "v"}
 
 
-def test_a_function_is_only_a_return_past_its_docstring():
-    for before, line in itertools.product(["", "    'text'\n"], ["return x + 1"]):
-        found = only_return(function(f"def f():\n{before}    {line}\n"))
-        assert found is not None and ast.unparse(found) == "x + 1"
-        for more in ["    y = 1\n", "    1\n"]:
-            assert (
-                only_return(function(f"def f():\n{before}{more}    {line}\n")) is None
-            )
-    for line in ["return", "pass", "x = 1", "'text'"]:
-        assert only_return(function(f"def f():\n    {line}\n")) is None
-
-
 def test_a_function_called_in_an_expression_reads_no_variable_of_its_caller():
     """scaled reads the module's rate, which a variable of that name bound
     around the call would take the place of, whatever binds it."""
@@ -517,6 +505,18 @@ def test_a_function_called_in_an_expression_reads_no_variable_of_its_caller():
         else:
             definition = definitions(source, "app.py", False, optimizing)["main"]
             assert "rate" not in json.dumps(emitted(definition))
+
+
+def test_a_function_is_only_a_return_past_its_docstring():
+    for before, line in itertools.product(["", "    'text'\n"], ["return x + 1"]):
+        found = only_return(function(f"def f():\n{before}    {line}\n"))
+        assert found is not None and ast.unparse(found) == "x + 1"
+        for more in ["    y = 1\n", "    1\n"]:
+            assert (
+                only_return(function(f"def f():\n{before}{more}    {line}\n")) is None
+            )
+    for line in ["return", "pass", "x = 1", "'text'"]:
+        assert only_return(function(f"def f():\n    {line}\n")) is None
 
 
 def test_renamed_statements_do_the_same_under_the_new_names():
