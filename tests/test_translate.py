@@ -1,7 +1,9 @@
-"""Each function beside the Translator class, over values built in full. What a
+"""Each function beside the Translator class, and the methods of it that only
+read what they are given, over values built in full. What a
 function writes as JSONata is evaluated, and compared with what Python gives."""
 
 import ast
+import functools
 import itertools
 import operator
 import re
@@ -31,10 +33,12 @@ from sfnx.translate import (
     DIRECTIVES,
     FORMAT_SPEC,
     MAX_SECONDS,
+    MODULE_IMPORTS,
     TIMEDELTA_UNITS,
     UNPICTURED,
     Bound,
     Span,
+    Translator,
     as_fstring,
     called_target,
     check_arguments,
@@ -792,3 +796,110 @@ def test_a_task_is_named_after_what_it_acts_on(resource, key, values):
         for arguments in [{}, "{% $a %}", expression("$a"), None]:
             assert called_target(name, arguments) is None
     assert called_target("arn:aws:states:::sqs:sendMessage", {key: "charge"}) is None
+
+
+def translator() -> Translator:
+    """One that knows no variable, for what needs only the values it is given."""
+
+    def compose(call: ast.Call, kind: str) -> tuple[dict[str, object], None]:
+        raise AssertionError(kind)
+
+    return Translator({}, {}, {}, {}, set(), compose, {})
+
+
+def test_a_slice_of_text_is_the_characters_python_reads():
+    texts = ["", "a", "abcd", "日本😀e"]
+    bounds = [None, 0, 1, 2, 3, 4, 6, -1, -2, -4, -6]
+    kinds: list[Callable[[int, str], Expr]] = [
+        lambda value, name: literal(value),
+        lambda value, name: expression(f"${name}", type=of(NUMBER)),
+    ]
+    for (one, other), lower, upper in itertools.product(
+        itertools.product(kinds, repeat=2), bounds, bounds
+    ):
+        ends = [
+            None if value is None else Bound(kind(abs(value), name), value < 0)
+            for value, kind, name in [(lower, one, "i"), (upper, other, "j")]
+        ]
+        code = translator().substring(expression("$s", type=of(STRING)), *ends)
+        for value in texts:
+            given = {"s": value, "i": abs(lower or 0), "j": abs(upper or 0)}
+            assert value_of(code, **given) == value[lower:upper], (lower, upper)
+    # A count of 0 back from the end is the end, where Python reads -0 as 0.
+    for value, count in itertools.product(texts, [literal(0), expression("$i")]):
+        s, end = expression("$s", type=of(STRING)), Bound(count, True)
+        assert value_of(translator().substring(s, end, None), s=value, i=0) == ""
+        assert value_of(translator().substring(s, None, end), s=value, i=0) == value
+
+
+def test_a_value_needs_a_name_unless_it_is_a_variable():
+    for code in ["$x", "$states", "$入力", "$x1"]:
+        assert not translator().bind(expression(code))
+        for around in ["({})", "{}.a", "{}[0]", "{} + 1", "$f({})", "-{}"]:
+            assert translator().bind(expression(around.format(code)))
+    assert all(translator().bind(literal(value)) for value in SCALARS)
+
+
+def test_a_name_that_would_hide_what_is_read_is_refused_where_it_is_written():
+    pair = parsed("(a, b)")
+    assert isinstance(pair, ast.Tuple)
+    names = dict(zip("ab", pair.elts, strict=True))
+    for size in range(3):
+        for reads in itertools.permutations(["a", "b", "c", "ab"], size):
+            values = [expression(f"${name} + 1", frozenset({name})) for name in reads]
+            hidden = [name for name in names if name in reads]
+            if not hidden:
+                translator().check_hiding(names, values)
+                continue
+            with pytest.raises(CompileError, match="would hide") as raised:
+                translator().check_hiding(names, values)
+            assert raised.value.message.startswith(f"{hidden[0]} is a variable")
+            assert raised.value.column == names[hidden[0]].col_offset + 1
+
+
+def test_a_comprehension_takes_one_for():
+    for around in ["[{} {}]", "({} {})", "{{{}: 1 {}}}"]:
+        for clauses in [["x in xs"], ["x in xs", "y in ys"], ["x in xs"] * 3]:
+            fors = " ".join(f"for {clause}" for clause in clauses)
+            node = parsed(around.format("x", fors))
+            assert isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.DictComp))
+            if len(clauses) == 1:
+                only = translator().one_for(node)
+                assert ast.unparse(only).strip() == fors
+                continue
+            with pytest.raises(CompileError, match="takes one for") as raised:
+                translator().one_for(node)
+            assert raised.value.column == node.generators[1].target.col_offset + 1
+
+
+def test_an_average_is_the_sum_of_a_list_over_its_own_length():
+    lists = ["xs", "x['a']", "[1, 2]", "ys"]
+    for one, other in itertools.product(lists, repeat=2):
+        node = parsed(f"sum({one}) / len( {other} )")
+        assert isinstance(node, ast.BinOp)
+        assert translator().is_average(node) == (one == other)
+    others = ["len(xs) / sum(xs)", "sum(xs, 1) / len(xs)", "max(xs) / len(xs)"]
+    others += ["sum(xs) / 2", "1 / len(xs)", "m.sum(xs) / len(xs)", "sum() / len()"]
+    others += ["sum(xs) / len(xs, k=1)", "sum(xs, start=1) / len(xs)", "a / b"]
+    for code in others:
+        node = parsed(code)
+        assert isinstance(node, ast.BinOp)
+        assert not translator().is_average(node), code
+
+
+def test_an_import_that_is_missing_is_one_that_python_reads_the_function_with():
+    for spelling in MODULE_IMPORTS:
+        node = parsed(spelling)
+        assert isinstance(node, ast.Attribute)
+        with pytest.raises(CompileError, match="is not imported; write ") as raised:
+            translator().check_module_import(node)
+        scope: dict[str, object] = {}
+        exec(raised.value.message.partition("; write ")[2], scope)
+        # timedelta is imported by its own name, without its module.
+        names = spelling.split(".")
+        first, *rest = names if names[0] in scope else names[1:]
+        assert callable(functools.reduce(getattr, rest, scope[first]))
+    for other in ["json.other", "x.loads", "order.id", "a.json.loads"]:
+        node = parsed(other)
+        assert isinstance(node, ast.Attribute)
+        translator().check_module_import(node)
