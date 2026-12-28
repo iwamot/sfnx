@@ -6,12 +6,17 @@ it and after it."""
 import copy
 import itertools
 import json
-from collections.abc import Callable
+from collections.abc import Iterable, Iterator
+from dataclasses import replace
 
 import pytest
 
 from sfnx import compiler, testing
 from sfnx.compiler import (
+    NAMED_ASSIGNS,
+    Draft,
+    Pass,
+    Refusal,
     Rounds,
     assign_before,
     assigned,
@@ -23,8 +28,10 @@ from sfnx.compiler import (
     commented_with,
     decide,
     drop_dead_assignments,
+    each_part,
     emitted,
     end_before_returns,
+    ended_as_returned,
     exits,
     fold_constants,
     fold_into_catching_tasks,
@@ -32,14 +39,18 @@ from sfnx.compiler import (
     from_asl,
     grouped,
     holders_of,
+    in_place,
     joined_comments,
     json_literal,
     known_values,
     leading,
     leaves,
     links,
+    live_reads,
     loose_expressions,
     merge_choices,
+    own_assign,
+    position,
     put_in_place,
     reached,
     reached_without,
@@ -50,6 +61,7 @@ from sfnx.compiler import (
     same_states,
     share_states,
     shared_comment,
+    snapshot,
     split_comment,
     spread_passes,
     start_decided,
@@ -60,13 +72,19 @@ from sfnx.compiler import (
     thread_choices,
     unreachable,
     ways_out,
+    with_default_merged,
+    with_pass_spread,
+    without_dead,
+    without_pass,
     written_sum,
     written_test,
     written_value,
 )
 from sfnx.expressions import ADD, Expr, expression
+from sfnx.legality import expressions_in
 from sfnx.locations import PREFIX
-from tests.machines import INPUT, Picks, graphs, machine
+from sfnx.syntax import names_read
+from tests.machines import INPUT, Picks, drafted, graphs, machine
 
 
 def tasks(call: testing.Call) -> object:
@@ -87,30 +105,25 @@ def does(definition: dict) -> list[tuple[object, ...]]:
     return found
 
 
-def tried(states: dict) -> dict[str, tuple]:
-    """No state is in a try."""
-    return dict.fromkeys(states, ())
-
-
 def decide_start(definition: dict[str, object]) -> None:
     """The start decided, as thread_choices goes on from it."""
     definition.update(start_decided(definition) or {})
 
 
-PASSES: list[Callable[[dict], object]] = [
+PASSES: list[Pass] = [
     fold_constants,
-    thread_choices,
-    lambda d: thread_choices(d, Rounds(), tried(d["States"])),
+    in_place(thread_choices, "enclosing"),
+    in_place(thread_choices, "enclosing", "rounds"),
     drop_dead_assignments,
-    lambda d: fold_into_catching_tasks(d, tried(d["States"])),
-    fold_start,
+    in_place(fold_into_catching_tasks, "enclosing"),
+    in_place(fold_start, "enclosing"),
     spread_passes,
     merge_choices,
-    lambda d: take_in_choices(d, Rounds()),
+    in_place(take_in_choices, "enclosing", "rounds"),
     share_states,
     return_in_place_of_passes,
     end_before_returns,
-    decide_start,
+    in_place(decide_start),
 ]
 NAMED = ["fold_constants", "thread_choices", "thread_choices_in_rounds"]
 NAMED += ["drop_dead_assignments", "fold_into_catching_tasks", "fold_start"]
@@ -123,7 +136,7 @@ def test_a_pass_keeps_what_a_machine_does(move):
     changed = 0
     for seed in range(400):
         definition = machine(seed)
-        if move is decide_start:
+        if move.__name__ == "decide_start":
             # It decides the Choice that starts a machine, whose variables
             # the start of another has assigned.
             definition["States"].pop("start", None)
@@ -145,16 +158,16 @@ def test_a_pass_keeps_what_a_machine_does(move):
                 },
                 "end": {"Type": "Succeed", "Output": "{% $a %}"},
             }
-        read = from_asl(definition)
-        assert isinstance(read, dict)
-        move(read)
-        after = emitted(read)
+        given = drafted(from_asl(definition))
+        before = snapshot(given.definition())
+        moved, _ = move(given)
+        assert emitted(given.definition()) == before
+        after = {**definition, **moved.definition()}
+        assert loose_expressions(moved.definition()) == []
+        after = emitted(after)
         assert isinstance(after, dict)
         changed += after != definition
         assert does(after) == does(definition), (seed, definition, after)
-        # What is left is written with the variables it reads in place, and
-        # the pass finds nothing more in a definition it left as it was.
-        assert loose_expressions(read) == []
     assert changed > 5
 
 
@@ -165,12 +178,9 @@ def test_a_pass_keeps_what_a_machine_does(move):
 )
 def test_a_pass_takes_all_it_can_in_one_go(move):
     for seed in range(200):
-        read = from_asl(machine(seed))
-        assert isinstance(read, dict)
-        move(read)
-        once = copy.deepcopy(emitted(read))
-        move(read)
-        assert emitted(read) == once
+        once, _ = move(drafted(from_asl(machine(seed))))
+        again, _ = move(once)
+        assert emitted(again.definition()) == emitted(once.definition())
 
 
 def steps(states: dict[str, dict]) -> set[tuple[str, str]]:
@@ -261,11 +271,12 @@ def test_every_transition_to_a_renamed_state_is_redirected():
         itertools.islice(graphs(), 0, None, 7), [{}, {"x": "y"}, {"y": "x", "z": "y"}]
     ):
         before = copy.deepcopy(states)
-        redirect(states, renamed)
+        found = redirect(states, renamed)
+        assert states == before
         for name, state in before.items():
             rule = state["Choices"]
             assert isinstance(rule, list)
-            assert states[name] == {
+            assert found[name] == {
                 **state,
                 "Choices": [{**rule[0], "Next": renamed.get(*[rule[0]["Next"]] * 2)}],
                 "Default": renamed.get(*[state["Default"]] * 2),
@@ -589,13 +600,15 @@ def test_an_assign_goes_right_before_the_transition():
             if key in keys:
                 holder: dict[str, object] = {k: fields[k] for k in keys}
                 values: dict[str, object] = {"a": 1}
-                assign_before(holder, key, values)
-                order = list(holder)
+                found = assign_before(holder, key, values)
+                assert list(holder) == list(keys)
+                order = list(found)
                 assert order.index("Assign") == order.index(key) - 1
                 assert [k for k in order if k != "Assign"] == list(keys)
                 again: dict[str, object] = {"b": 2}
-                assign_before(holder, key, again)
-                assert holder["Assign"] is again and list(holder) == order
+                other = assign_before(found, key, again)
+                assert other["Assign"] is again and list(other) == order
+                assert found["Assign"] is values
 
 
 def located(*spans: str) -> str:
@@ -685,9 +698,9 @@ def test_states_that_read_their_name_are_not_shared():
             "Choices": [{"Condition": "{% $b %}", "Next": "one"}],
             "Default": "one" if same_name else "other",
         }
-        definition: dict[str, object] = {"StartAt": "start", "States": states}
-        share_states(definition)
-        assert ("other" in states) == (code != "$a")
+        shared, refusals = share_states(drafted({"StartAt": "start", "States": states}))
+        assert ("other" in shared.states) == (code != "$a")
+        assert bool(refusals) == (code != "$a")
 
 
 def test_a_shared_state_has_its_text_once_and_the_spans_of_both():
@@ -779,7 +792,7 @@ def test_a_choice_taken_in_goes_where_the_two_went():
         definition = {"QueryLanguage": "JSONata", "StartAt": "test", "States": states}
         read = from_asl(definition)
         assert isinstance(read, dict)
-        take_in_choices(read, Rounds())
+        take_in_choices(read, Rounds(), dict.fromkeys(read["States"], ()))
         after = emitted(read)
         assert isinstance(after, dict)
         for given in inputs:
@@ -795,3 +808,247 @@ def test_a_choice_taken_in_goes_where_the_two_went():
             assert found.error == before.error, (states, after, given)
             if before.error is None:
                 assert found.output == before.output, (states, after, given)
+
+
+# What the passes are made of: each gives a new state or a new Draft.
+
+
+def test_a_change_is_made_to_each_part_of_a_state():
+    for name, state in machine_states(range(60)):
+        parts = [state, *state.get("Choices", []), *state.get("Catch", [])]
+        before = copy.deepcopy(state)
+        seen = []
+
+        def mark(part: dict[str, object], i: int, seen: list = seen) -> dict:
+            seen.append(i)
+            return {**part, "seen": i}
+
+        found = each_part(state, mark)
+        assert state == before, name
+        assert sorted(seen) == list(range(len(parts)))
+        others = [*found.get("Choices", []), *found.get("Catch", [])]
+        assert [p["seen"] for p in [found, *others]] == list(range(len(parts)))
+        assert each_part(state, lambda part, _: part) == state
+
+
+def test_an_assign_of_its_own_can_be_written_into():
+    for _, state in machine_states(range(60)):
+        before = copy.deepcopy(state)
+        found = own_assign(state, 0)
+        assert found == state
+        found.setdefault("Assign", {})["new"] = 1
+        assert state == before
+
+
+def test_a_part_is_found_where_the_holders_have_it():
+    for _, state in machine_states(range(60)):
+        for i, holder in enumerate(holders_of(state)):
+            assert position(state, holder) == i
+
+
+def test_a_transition_went_past_nothing_that_is_not_noted():
+    rounds = Rounds({("a", 1): frozenset({"b"})})
+    for name, i in itertools.product("ab", range(3)):
+        assert rounds.at(name, i) == ({"b"} if (name, i) == ("a", 1) else set())
+
+
+def test_a_draft_is_written_out_as_its_start_and_its_states():
+    for seed in range(20):
+        read = machine(seed)
+        found = drafted(read).definition()
+        assert found == {"StartAt": read["StartAt"], "States": read["States"]}
+
+
+def test_a_step_in_place_leaves_what_it_is_given():
+    def scribble(definition: dict, rounds: Rounds, enclosing: dict) -> None:
+        """Write into all a pass may write into."""
+        for state in definition["States"].values():
+            for part in holders_of(state):
+                part.setdefault("Assign", {})["new"] = 1
+        definition["States"]["added"] = {"Type": "Succeed"}
+        definition["StartAt"] = "added"
+        rounds.passed["added", 0] = frozenset({"a"})
+        rounds.taken_in.add(("a", "b"))
+        enclosing["added"] = ()
+
+    for seed in range(60):
+        given = drafted(machine(seed))
+        before = copy.deepcopy(given)
+        found, refusals = in_place(scribble, "rounds", "enclosing")(given)
+        assert given == before and refusals == []
+        assert found.start == "added" and "added" in found.states
+        assert found.enclosing == {**given.enclosing, "added": ()}
+        assert found.passed == {("added", 0): {"a"}}
+        assert found.taken_in == {("a", "b")}
+
+
+def machine_states(seeds: Iterable[int]) -> Iterator[tuple[str, dict]]:
+    for seed in seeds:
+        states = machine(seed)["States"]
+        assert isinstance(states, dict)
+        yield from states.items()
+
+
+def test_a_state_without_its_dead_assignments_does_the_same():
+    dropped = 0
+    for seed in range(150):
+        definition = machine(seed)
+        read = drafted(from_asl(definition))
+        live = live_reads(read.states)
+        states = {n: without_dead(state, live) for n, state in read.states.items()}
+        after = emitted({**definition, "States": states})
+        assert isinstance(after, dict)
+        assert does(after) == does(definition)
+        dropped += after != definition
+        # What is left was read somewhere.
+        used = {n for c in expressions_in(read.states) for n in names_read(c)}
+        for state in states.values():
+            for part in holders_of(state):
+                assert "Assign" not in part or part["Assign"]
+                assert assigns(part).keys() <= used
+    assert dropped > 5
+
+
+def test_what_a_named_assignment_assigns_is_not_dead():
+    for named in [[], ["a"], ["b"], ["a", "b"]]:
+        state: dict[str, object] = {"Type": "Pass", "Assign": {"a": 1, "b": 2}}
+        state |= {"Next": "x", NAMED_ASSIGNS: named}
+        found = without_dead(state, {"x": set()})
+        assert list(assigns(found)) == named
+
+
+def test_the_ways_to_a_pass_that_goes_lead_on():
+    for seed in range(60):
+        definition = drafted(machine(seed))
+        for name in definition.states:
+            # A Pass on every way to the state, whose comment it takes.
+            added = replace(
+                definition,
+                start="gone" if definition.start == name else definition.start,
+                states={
+                    **redirect(definition.states, {name: "gone"}),
+                    "gone": {"Type": "Pass", "Comment": "why", "Next": name},
+                },
+            )
+            found = without_pass(added, "gone")
+            assert found.start == definition.start
+            assert found.states == {
+                **definition.states,
+                name: {**definition.states[name], "Comment": "why"},
+            }
+
+
+def test_a_comment_goes_with_the_pass_where_another_way_misses_it():
+    for ways in itertools.product(["gone", "end"], repeat=2):
+        states: dict[str, dict[str, object]] = {
+            "test": {
+                "Type": "Choice",
+                "Choices": [{"Condition": "{% $a %}", "Next": ways[0]}],
+                "Default": ways[1],
+            },
+            "gone": {"Type": "Pass", "Comment": "why", "Next": "end"},
+            "end": {"Type": "Succeed"},
+        }
+        found = without_pass(Draft("test", states), "gone")
+        assert ("Comment" in found.states["end"]) == (ways == ("gone", "gone"))
+
+
+def test_two_choices_as_one_test_what_the_two_did():
+    owns: list[dict[str, object]] = [{}, {"Assign": {"own": 1}}]
+    tests = ["n > 0", "n > 1", "n = 2"]
+    for one, other, own, later, size in itertools.product(
+        tests, tests, owns, [{}, {"Assign": {"own": 2}}], [1, 2]
+    ):
+        given = {"Type": "Pass", "Assign": {"own": 0}, "Next": "first"}
+        rule = {"Condition": f"{{% {INPUT}.{one} %}}", "Next": "yes"}
+        inner = {"Condition": f"{{% {INPUT}.{other} %}}", **later, "Next": "no"}
+        states = {
+            "start": given,
+            "first": {
+                "Type": "Choice",
+                "Choices": [rule] * size,
+                **own,
+                "Default": "second",
+            },
+            "second": {
+                "Type": "Choice",
+                "Choices": [inner],
+                **later,
+                "Default": "yes",
+            },
+            "yes": {"Type": "Succeed", "Output": ["yes", "{% $own %}"]},
+            "no": {"Type": "Succeed", "Output": ["no", "{% $own %}"]},
+        }
+        definition = {"QueryLanguage": "JSONata", "StartAt": "start", "States": states}
+        passed = {("second", 1): frozenset({"x"}), ("first", 1): frozenset({"y"})}
+        draft = replace(drafted(definition), passed=passed)
+        found = with_default_merged(draft, "first")
+        assert "second" not in found.states
+        assert does({**definition, **found.definition()}) == does(definition)
+        # Each rule still went past what it did.
+        assert found.passed["first", 1] == {"y"}
+        assert found.passed["first", size + 1] == {"x"}
+
+
+def test_each_way_into_a_pass_that_is_spread_holds_what_it_is_given():
+    spread = 0
+    for seed in range(100):
+        given = drafted(machine(seed))
+        for name, state in given.states.items():
+            if state["Type"] != "Pass" or name == given.start:
+                continue
+            spread += 1
+            held: dict[tuple[str, int], dict[str, object]] = {
+                (owner, i): {"way": f"{owner}{i}"}
+                for owner, source in given.states.items()
+                for i, part in enumerate(holders_of(source))
+                if name in (part.get("Next"), part.get("Default"))
+            }
+            found = with_pass_spread(given, name, held)
+            assert found.states.keys() == given.states.keys() - {name}
+            for owner, after in found.states.items():
+                parts = zip(
+                    holders_of(given.states[owner]), holders_of(after), strict=True
+                )
+                for i, (old, new) in enumerate(parts):
+                    if (owner, i) in held:
+                        key = "Next" if "Next" in old else "Default"
+                        assert new[key] == state["Next"]
+                        assert new["Assign"] == held[owner, i]
+                    elif i:
+                        assert new == old
+    assert spread > 20
+
+
+def test_a_state_that_returns_itself_does_what_the_two_did():
+    task = {"Type": "Task", "Resource": "arn:aws:states:::lambda:invoke"}
+    task |= {"Arguments": {"x": "{% " + INPUT + ".n %}"}}
+    wait = {"Type": "Wait", "Seconds": 1}
+    outputs = [1, "{% $a %}", {"k": "{% $a + 1 %}"}, "{% $b %}"]
+    for first, output, assign in itertools.product(
+        [task, wait], outputs, [{}, {"Assign": {"a": 5}}]
+    ):
+        state = {**first, **assign, "Next": "end"}
+        states = {
+            "start": {"Type": "Pass", "Assign": {"a": 1, "b": 2}, "Next": "it"},
+            "it": state,
+            "end": {"Type": "Succeed", "Comment": "why", "Output": output},
+        }
+        definition = {"QueryLanguage": "JSONata", "StartAt": "start", "States": states}
+        read = drafted(from_asl(definition))
+        found = ended_as_returned(read.states["it"], read.states["end"])
+        assert isinstance(found, dict)
+        assert found["End"] is True and "Next" not in found
+        assert found["Comment"] == "why"
+        whole = {"start": states["start"], "it": emitted(found)}
+        after = {**definition, "States": whole}
+        assert does(after) == does(definition)
+
+
+def test_a_return_that_reads_its_state_is_not_moved():
+    succeed = {"Type": "Succeed", "Output": "{% $states.context.State.Name %}"}
+    for kind in ["Task", "Wait"]:
+        read = from_asl(succeed)
+        assert isinstance(read, dict)
+        found = ended_as_returned({"Type": kind, "Next": "end"}, read)
+        assert isinstance(found, Refusal)
