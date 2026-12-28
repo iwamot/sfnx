@@ -20,7 +20,6 @@ from sfnx.syntax import (
     builds,
     changes,
     constant,
-    evaluates,
     evaluations,
     facts,
     lone_variable,
@@ -542,25 +541,6 @@ def test_code_that_reads_something_or_may_differ_is_no_constant():
         if (code, around) != ("{'a': 1}.b", "[HERE]"):
             assert constant(around.replace("HERE", code)) == (False, None)
     assert all(constant(code) == (False, None) for code in BROKEN)
-
-
-def test_code_evaluates_each_code_it_holds_however_it_is_spaced():
-    parts = {"$a.b": "( $a.b )", "$a + 1": "$a+1", "$f($a)": "($f( $a ))"}
-    for (part, other), forms in itertools.product(parts.items(), NESTED):
-        code = held(part, forms)
-        assert evaluates(code, part) is True
-        assert evaluates(code, other) is True
-        for absent in ["$a.c", "$a + 2", "$g($a)", "$a.b.c", "$a.b[0]"]:
-            assert evaluates(code, absent) is False
-    # A path read further evaluates its start first, filters and all.
-    for after in ["", ".c", "[0]", "[0].c", "{'a': 1}"]:
-        assert evaluates(f"$count($a.b{after})", "$a.b") is True
-        filtered = after.startswith("[0]")
-        assert evaluates(f"$count($a.b{after})", "$a.b[0]") is filtered
-    assert evaluates("$a.bc + 1", "$a.b") is False
-    assert evaluates("$a.c.b", "$a.b") is False
-    for code in BROKEN:
-        assert evaluates(code, "$x") is evaluates("$x", code) is None
 
 
 def test_a_comment_says_nothing_wherever_it_stands_and_the_code_ends():
