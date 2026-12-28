@@ -552,6 +552,10 @@ class Translator:
     inner: tuple[str, ...] = ()
     # The functions whose value is being written in, innermost last.
     inlining: tuple[str, ...] = ()
+    # The names a part of the expression around here binds, each with what the
+    # machine binds it to, if anything, which is what a function called here
+    # reads under that name.
+    hidden: Mapping[str, Expr | None] = dataclasses.field(default_factory=dict)
     # One for the whole statement.
     found: Found = dataclasses.field(default_factory=Found)
 
@@ -593,6 +597,15 @@ class Translator:
         found = Found()
         value = replace(self, accepts_task=True, found=found).expr(node)
         return value, found.task
+
+    def binding(self, names: Mapping[str, Expr]) -> "Translator":
+        """The one for a part that binds names of its own."""
+        machine = {name: self.bindings.get(name) for name in names}
+        return replace(
+            self,
+            bindings={**self.bindings, **names},
+            hidden={**machine, **self.hidden},
+        )
 
     def branch(self) -> "Translator":
         """The one for a part that does not always run."""
@@ -861,8 +874,7 @@ class Translator:
             for name, kind in names.items()
         }
         return replace(
-            self,
-            bindings={**self.bindings, **parameters},
+            self.binding(parameters),
             inner=(*self.inner, *spelled.values()),
             comprehending=True,
         )
@@ -2617,21 +2629,26 @@ class Translator:
         parameter = key.args.args[0].arg
         items = source.type.items if source.type else None
         # The parameters are the function's own names, hiding neither what the
-        # list reads nor what the key reads under a name of its own.
-        taken = self.hides([source]) | {
-            self.spelling(read.id)
-            for read in ast.walk(key.body)
-            if isinstance(read, ast.Name)
-        }
+        # list reads nor what the key reads under a name of its own, in a
+        # function it calls too.
+        spelled = self.spelling(parameter)
+        read = self.binding({parameter: expression("$" + spelled, type=items)})
+        taken = (
+            self.hides([source])
+            | {self.spelling(name) for name in uses([read.expr(key.body)])}
+            | {
+                self.spelling(name.id)
+                for name in ast.walk(key.body)
+                if isinstance(name, ast.Name)
+            }
+        )
         first = unused("a", taken)
         second = unused("b", taken | {first})
         keys = []
         for variable in (first, second):
             item = expression("$" + variable, type=items)
             compared = replace(
-                self,
-                bindings={**self.bindings, parameter: item},
-                inner=(*self.inner, variable),
+                self.binding({parameter: item}), inner=(*self.inner, variable)
             )
             keys.append(compared.expr(key.body))
         declared = keys[0].type
@@ -2789,12 +2806,16 @@ class Translator:
     def returned_value(
         self, name: str, passed: dict[str, Expr], returned: ast.expr
     ) -> Expr:
-        body = replace(
+        """What a function returns, which reads its parameters and the
+        variables of the machine, not those bound around the call."""
+        bindings = {**self.bindings, **self.hidden}
+        function = replace(
             self,
-            bindings={**self.bindings, **passed},
+            bindings={n: value for n, value in bindings.items() if value is not None},
+            hidden={},
             inlining=(*self.inlining, name),
         )
-        return body.expr(returned)
+        return function.binding(passed).expr(returned)
 
     def json_loads(self, node: ast.Call) -> Expr:
         if node.keywords or len(node.args) != 1:
