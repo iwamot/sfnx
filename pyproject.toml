@@ -45,7 +45,7 @@ Issues = "https://github.com/iwamot/sfnx/issues"
 dev = [
     # Runs on Python 3.12 and later; tests/conftest.py leaves out the tests that
     # use it on 3.11.
-    "footfault==0.18.0; python_version >= '3.12'",
+    "footfault==0.19.0; python_version >= '3.12'",
     "hypothesis==6.179.0",
     "jsonata-python==0.7.2",
     "pip-licenses==6.0.2",
