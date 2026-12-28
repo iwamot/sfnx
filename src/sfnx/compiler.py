@@ -1030,7 +1030,6 @@ class Scope:
             set(renaming.values()),
             parameters,
         )
-        self.expansions.append(frame)
         read = {
             n.id
             for n in ast.walk(ast.Module(body, []))
@@ -1042,11 +1041,15 @@ class Scope:
                 self.pass_argument(
                     name, written[parameter.arg], parameter, name in read
                 )
-            self.block(body)
-            if self.graph.reachable:
-                self.give_back(ast.copy_location(ast.Return(None), node))
+            # The arguments are the caller's: one may call the function too.
+            self.expansions.append(frame)
+            try:
+                self.block(body)
+                if self.graph.reachable:
+                    self.give_back(ast.copy_location(ast.Return(None), node))
+            finally:
+                self.expansions.pop()
         finally:
-            self.expansions.pop()
             for name in renaming.values():
                 self.translator.arguments.pop(name, None)
         self.join(frame.returns)
