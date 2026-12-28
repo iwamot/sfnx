@@ -21,6 +21,7 @@ from sfnx.compiler import (
     Draft,
     Handler,
     Reaching,
+    Refusal,
     after,
     alone,
     annotate,
@@ -28,6 +29,7 @@ from sfnx.compiler import (
     as_expr,
     assigned_before_failures,
     assigned_names,
+    assigns,
     both_reads,
     bound_in,
     bound_once,
@@ -49,7 +51,6 @@ from sfnx.compiler import (
     flags,
     from_asl,
     global_names,
-    in_place,
     in_place_of,
     is_machine,
     is_range,
@@ -517,6 +518,37 @@ def test_a_function_is_only_a_return_past_its_docstring():
             )
     for line in ["return", "pass", "x = 1", "'text'"]:
         assert only_return(function(f"def f():\n    {line}\n")) is None
+
+
+def test_a_loop_compiled_again_for_wider_types_keeps_the_names_written():
+    """acc is only null before the loop. A body that assigns it another type is
+    compiled again, and so is one that fails with acc as null."""
+    loops = {
+        "for i in range(3)": "i",
+        "for x in xs": "x",
+        "for i, x in enumerate(xs)": "x",
+        "while xs[0] > 0": "xs[0]",
+    }
+    bodies = ["None", "{0}", "{0} if acc is None else acc + {0}"]
+    for (loop, value), body, first, own, inside, optimizing in itertools.product(
+        loops.items(), bodies, *[[True, False]] * 4
+    ):
+        lines = [
+            "from sfnx import state_machine",
+            "@state_machine",
+            "def main(input):",
+            '    xs: list[int] = input["xs"]',
+            "    acc = None" + "  # state: Init" * first,
+            f"    {loop}:" + "  # state: Loop" * own,
+            f"        b = {value}" + "  # state: Body" * inside,
+            f"        acc = {body.format(value)}",
+            "    return acc",
+        ]
+        source = "\n".join(lines)
+        definition = definitions(source, "app.py", False, optimizing)["main"]
+        names = {"Init": first, "Loop": own, "Body": inside}
+        written = {name for name, on in names.items() if on}
+        assert scope_states(definition).keys() & names.keys() == written
 
 
 def test_renamed_statements_do_the_same_under_the_new_names():
@@ -1336,13 +1368,13 @@ def joining(first: object, then: object) -> dict:
     return note_reads(read)
 
 
-def join_the_task(definition: dict) -> None:
+def join_the_task(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """A wrong pass: a is assigned in the Task, whose own values read it from
     before the state, as does the except clause where one of them fails."""
-    states = definition["States"]
-    states["b"]["Assign"] = {**states["a"]["Assign"], **states["b"]["Assign"]}
-    definition["StartAt"] = "b"
-    del states["a"]
+    states = dict(draft.states)
+    joined = {**assigns(states.pop("a")), **assigns(states["b"])}
+    states["b"] = {**states["b"], "Assign": joined}
+    return replace(draft, start="b", states=states), []
 
 
 VALUES = ["{% $a %}", "{% 1 / $z %}", "{% $a / $z %}", 1]
@@ -1352,8 +1384,8 @@ def test_a_pass_that_moves_an_assignment_past_a_read_is_reported():
     for first, then in itertools.product([1, "{% $z %}"], VALUES):
         definition = joining(first, then)
         assert misread(definition) == []
-        join_the_task(definition)
-        found = misread(definition)
+        joined, _ = join_the_task(drafted(definition))
+        found = misread(joined.definition())
         read = "$a" in str(then)
         assert (
             any(line.startswith("b: $") and "reads a of [0]" in line for line in found)
@@ -1402,8 +1434,8 @@ def test_a_value_is_after_the_failures_noted_on_it():
             assert [c for c in noted if after(value, c)] == list(picked)
 
 
-def nothing(definition: dict) -> None:
-    pass
+def nothing(draft: Draft) -> tuple[Draft, list[Refusal]]:
+    return draft, []
 
 
 def test_a_checked_round_names_the_pass_that_misreads():
@@ -1411,16 +1443,15 @@ def test_a_checked_round_names_the_pass_that_misreads():
         for before, behind in itertools.product(range(2), repeat=2):
             line = [nothing] * before + list(passes) + [nothing] * behind
             draft = drafted(joining(1, "{% $a %}"))
-            moves = [in_place(move) for move in line]
             if passes == (nothing,):
-                assert run_round(draft, moves, 3, True) == draft
+                assert run_round(draft, line, 3, True) == draft
                 continue
             with pytest.raises(AssertionError) as failure:
-                run_round(draft, moves, 3, True)
+                run_round(draft, line, 3, True)
             lines = str(failure.value).splitlines()
             assert lines[0] == "join_the_task in round 3:"
             assert "changed:" in lines and "StartAt: a -> b" in lines
-            assert run_round(draft, moves, 3, False).start == "b"
+            assert run_round(draft, line, 3, False).start == "b"
 
 
 def test_the_changes_of_a_pass_are_the_start_then_the_states():
@@ -1438,7 +1469,7 @@ def test_a_pass_is_logged_at_debug_where_it_changes_a_definition(caplog, move, l
     for level in [logging.INFO, logging.DEBUG]:
         caplog.clear()
         with caplog.at_level(level, logger="sfnx.passes"):
-            found = traced(in_place(move), drafted(joining(1, "{% $a %}")))
+            found = traced(move, drafted(joining(1, "{% $a %}")))
         assert found.start == ("b" if logged else "a")
         shown = logged and level == logging.DEBUG
         assert [r.getMessage().split("\n")[0] for r in caplog.records] == (
