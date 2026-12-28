@@ -27,7 +27,6 @@ from sfnx.syntax import (
     children,
     closed,
     constant,
-    evaluates,
     evaluations,
     facts,
     filled_from_context,
@@ -54,8 +53,8 @@ from sfnx.syntax import (
     references,
     repeats,
     representable,
-    same_code,
     sensitivity,
+    shape,
     states_read,
     strictness,
     stronger_numeric_test,
@@ -564,23 +563,10 @@ def test_code_that_reads_something_or_may_differ_is_no_constant():
     assert all(constant(code) == (False, None) for code in BROKEN)
 
 
-def test_code_evaluates_each_code_it_holds_however_it_is_spaced():
-    parts = {"$a.b": "( $a.b )", "$a + 1": "$a+1", "$f($a)": "($f( $a ))"}
-    for (part, other), forms in itertools.product(parts.items(), NESTED):
-        code = held(part, forms)
-        assert evaluates(code, part) is True
-        assert evaluates(code, other) is True
-        for absent in ["$a.c", "$a + 2", "$g($a)", "$a.b.c", "$a.b[0]"]:
-            assert evaluates(code, absent) is False
-    # A path read further evaluates its start first, filters and all.
-    for after in ["", ".c", "[0]", "[0].c", "{'a': 1}"]:
-        assert evaluates(f"$count($a.b{after})", "$a.b") is True
-        filtered = after.startswith("[0]")
-        assert evaluates(f"$count($a.b{after})", "$a.b[0]") is filtered
-    assert evaluates("$a.bc + 1", "$a.b") is False
-    assert evaluates("$a.c.b", "$a.b") is False
-    for code in BROKEN:
-        assert evaluates(code, "$x") is evaluates("$x", code) is None
+def shape_of(code: str) -> object:
+    tree = tree_of(code)
+    assert tree is not None, code
+    return shape(tree)
 
 
 def test_a_comment_says_nothing_wherever_it_stands_and_the_code_ends():
@@ -588,7 +574,7 @@ def test_a_comment_says_nothing_wherever_it_stands_and_the_code_ends():
     comments = ["/* c */", "/**/", "/* c */ /* d */", "/* / * \n */"]
     for code, comment, end in itertools.product(codes, comments, ["", " ", "\n"]):
         for commented in [f"{code} {comment}{end}", f"{comment} {code}{end}"]:
-            assert same_code(commented, code), commented
+            assert shape_of(commented) == shape_of(code), commented
             assert constant(commented) == constant(code), commented
 
 
@@ -597,7 +583,7 @@ def test_code_that_is_broken_or_only_a_comment_has_no_tree():
         assert tree_of(code) is None, code
 
 
-def test_the_same_code_is_the_same_however_it_is_written():
+def test_code_has_one_shape_however_it_is_written():
     written = [
         ["$a + 1", "$a+1", " ($a + 1) ", "$a /* one */ + 1"],
         ["1 + $a", "(1)+$a"],
@@ -608,8 +594,8 @@ def test_the_same_code_is_the_same_however_it_is_written():
     ]
     for one, other in itertools.product(range(len(written)), repeat=2):
         for first, second in itertools.product(written[one], written[other]):
-            assert same_code(first, second) == (one == other), (first, second)
-    assert not any(same_code(code, code) for code in BROKEN)
+            same = shape_of(first) == shape_of(second)
+            assert same == (one == other), (first, second)
 
 
 # Paths a numeric test may be of, and what is no plain test of one.
