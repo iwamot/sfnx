@@ -79,6 +79,17 @@ def test_an_attribute_is_there_for_every_name_but_a_private_one(holder):
         assert not hasattr(holder, name)
 
 
+@pytest.mark.parametrize("kind", ["sdk", "optimized"])
+def test_a_name_read_from_a_service_is_its_operation_or_its_error(kind):
+    services = aws.Services(kind)
+    for service, name in itertools.product(SERVICES, NAMES):
+        with pytest.raises(NotImplementedError) as raised:
+            getattr(getattr(services, service), name)()
+        assert f"aws.{kind}.{service}.{name}()" in str(raised.value)
+        errors = getattr(services, service).errors
+        assert getattr(errors, name) is aws.error(service, name)
+
+
 def test_parallel_gives_what_each_branch_returns_in_order():
     for values in ITEMS:
         given = copy.deepcopy(values)

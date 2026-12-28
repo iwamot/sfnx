@@ -18,11 +18,14 @@ from sfnx.integrations import (
     check_service_name,
     java_error,
     java_exception_name,
+    java_pascal,
     java_service_name,
+    java_words,
     near,
     no_service,
     optimized_integration,
     optimized_resource,
+    pascal,
     sdk_integration,
     sdk_member,
     sdk_resource,
@@ -332,6 +335,44 @@ SHAPES = {
     # The service's own exception keeps this name.
     "DynamoDbException": "DefaultDynamoDbException",
 }
+
+
+def named_in_models() -> set[str]:
+    """The IDs of the services and the names of their errors and members."""
+    names = {*MEASURED_SERVICES, *SHAPES, *MEASURED_MEMBERS}
+    for service in SDK:
+        model = model_of(service)
+        names |= {str(model.service_id), *(e.name for e in model.error_shapes)}
+        for shape in model.shape_names:
+            names |= set(getattr(model.shape_for(shape), "members", ()))
+    return names
+
+
+def test_the_words_of_a_name_are_all_of_its_letters_each_cased_as_one():
+    for name in named_in_models():
+        words = java_words(name)
+        assert "".join(words) == re.sub(r"[^A-Za-z0-9]", "", name)
+        for word in words:
+            # A capital after a lowercase letter starts another word, and so
+            # does the last of a run of capitals.
+            assert not re.search(r"[a-z][A-Z][a-zA-Z0-9]|[A-Z]{2}[a-z]", word), name
+
+
+def test_a_name_in_java_has_one_capital_for_each_word():
+    for name in named_in_models():
+        spelled = java_pascal(name)
+        assert spelled.lower() == re.sub(r"[^a-z0-9]", "", name.lower())
+        starts = [word[0] for word in java_words(name)]
+        assert len(re.findall(r"[A-Z]", spelled)) == sum(map(str.isalpha, starts))
+        assert not spelled[0].islower()
+
+
+def test_a_member_of_an_optimized_integration_differs_in_its_first_letter_only():
+    assert pascal("awsvpcConfiguration") == "AwsvpcConfiguration"
+    assert pascal("BOOL") == "BOOL"
+    for member in named_in_models():
+        assert pascal(member)[0] == member[0].upper()
+        assert pascal(member)[1:] == member[1:]
 
 
 def test_a_service_is_named_as_java_cases_its_words():

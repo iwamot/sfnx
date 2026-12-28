@@ -9,40 +9,60 @@ from dataclasses import dataclass
 
 import jsonata
 import pytest
+from jsonata.parser import Parser
 
+from sfnx import syntax
 from sfnx.syntax import (
+    SYMBOLS,
     EvaluationCount,
     Place,
     Strictness,
     UndefinedPropagation,
     always_read,
     atomic,
+    binds,
     builds,
+    carries,
     changes,
+    children,
+    closed,
     constant,
     evaluates,
     evaluations,
     facts,
+    filled_from_context,
+    filling,
     lone_variable,
     looser_than_and,
+    may_fill,
     mentions,
     most_reads,
     names_read,
+    nodes,
+    numeric_test,
     opposite_numeric_test,
     path_alone,
+    per_item,
     propagation,
+    readable,
     reads_context,
     reads_of,
     reads_own_context,
     reads_own_states,
     reads_state_name,
     reads_the_name,
+    references,
+    repeats,
+    representable,
     same_code,
     sensitivity,
+    states_read,
     strictness,
     stronger_numeric_test,
+    symbols_of,
     tree_of,
     unsupported_reference,
+    within,
 )
 
 
@@ -649,3 +669,299 @@ def test_the_stronger_of_two_tests_holds_only_where_both_do():
         assert stronger_numeric_test(code, code) is None
     # A name in backquotes is the name.
     assert stronger_numeric_test("$x.a >= 2", "$x.`a` > 2") == "$x.`a` > 2"
+
+
+def node_of(code: str) -> Parser.Symbol:
+    tree = tree_of(code)
+    assert tree is not None, code
+    return tree
+
+
+def test_readable_code_gives_what_the_code_does_without_its_comment():
+    for code, comment in itertools.product(["1", "$x.k", "'a' & 'b'"], ["", "/* c */"]):
+        found = jsonata.Jsonata(readable(code + comment))
+        assert found.evaluate(None, {"x": {"k": 5}}) == {
+            "1": 1,
+            "$x.k": 5,
+            "'a' & 'b'": "ab",
+        }.get(code)
+
+
+def test_arithmetic_carries_the_undefined_of_every_variable_in_it():
+    """JSONata is the oracle: with $x alone undefined, what carries $x is
+    undefined, and other arithmetic is not."""
+    atoms = ["$x", "$y", "1"]
+    for a, first, b, second, c in itertools.product(atoms, "+-*/%", atoms, "+*", atoms):
+        for code in [f"{a} {first} {b} {second} {c}", a]:
+            found = jsonata.Jsonata(code).evaluate(None, {"y": 3})
+            assert carries(node_of(code), "x") == (found is None), code
+    for code in ["$x & 'a'", "$x = 1", "[$x]", "$type($x)", "$x and true", "'$x'"]:
+        assert not carries(node_of(code), "x")
+        assert not carries(node_of(f"({code}) + 1"), "x")
+
+
+def test_a_name_bound_around_code_is_not_read_eagerly():
+    for (code, (least, _)), form in itertools.product(READING.items(), FORMS):
+        tree = node_of(form.around(code))
+        free_reads = syntax.eager(tree, of())
+        assert ("x" in free_reads) == bool(least and form.least)
+        for bound in [of("x"), of("y"), of("x", "c", "r")]:
+            assert syntax.eager(tree, bound) == free_reads - bound
+
+
+def test_a_plain_numeric_test_is_its_path_its_operator_and_its_bound():
+    tests = list(itertools.product(PATHS, ORDERS, BOUNDS))
+    found = {}
+    for path, order, bound in tests:
+        parts = numeric_test(f"{path} {order} {bound}")
+        assert parts is not None
+        assert parts[1:] == (order, bound)
+        assert numeric_test(f" {path}{order}{bound} ") == parts
+        found[path] = parts[0]
+        assert parts[0] == found[path]
+    assert len(set(found.values())) == len(PATHS)
+    assert all(numeric_test(code) is None for code in NOT_PLAIN)
+
+
+def test_what_is_read_for_each_item_is_in_a_filter_a_group_or_a_sort():
+    per = {"$r[(HERE) = 1]", "$r^(HERE)", "$r{$string(HERE): 1}"}
+    codes = [*[form.code for form in FORMS], "$r.b[HERE]", "$r[0][HERE]", "$r[HERE].b"]
+    per |= set(codes[-3:])
+    for code in codes:
+        tree = node_of(code.replace("HERE", "$x"))
+        inner = [part for node in nodes(tree) for part in per_item(node)]
+        read = {node.value for part in inner for node in nodes(part)}
+        assert ("x" in read) == (code in per), code
+
+
+def test_a_variable_repeats_wherever_it_is_read_and_not_bound():
+    for (code, (_, most)), forms in itertools.product(READING.items(), NESTED):
+        tree = node_of(held(code, forms))
+        assert repeats(tree, "x", of()) == (most > 0)
+        assert not repeats(tree, "x", of("x"))
+        assert repeats(tree, "x", of("other")) == (most > 0)
+
+
+def test_a_constant_is_closed_in_every_form_that_reads_nothing():
+    around = ["(HERE)", "[HERE, 1]", "{'k': HERE}", "HERE = 1", "-(HERE)"]
+    around += ["true ? (HERE) : 1", "$count(HERE)", "[1, 2][HERE]", "{'k': 1}.k[HERE]"]
+    constants = ["1", "'a'", "true", "null", "1 + 2 * 3", "[1, [2]]", "'a' = 'b'"]
+    others = ["$x", "a", "$random()", "'a' & 'b'", "'${Name}'", "9007199254740992"]
+    others += ["$x.a", "function($v) { $v }", "$string(1)"]
+    for one, other in itertools.product(["HERE", *around], around):
+        for code in [*constants, *others]:
+            tree = node_of(other.replace("HERE", one.replace("HERE", code)))
+            for strings in [True, False]:
+                assert closed(tree, strings) == (code in constants), code
+            # An order may compare strings, where any is written.
+            ordered = node_of(other.replace("HERE", f"1 < ({code})"))
+            assert not closed(ordered, True)
+            assert closed(ordered, False) == (code in constants)
+
+
+def test_a_value_is_representable_unless_a_number_in_it_is_not_exact():
+    held_as = [
+        lambda value: value,
+        lambda value: [1, value],
+        lambda value: {"k": value},
+        lambda value: [{"a": [value]}, "b"],
+    ]
+    exact = [True, False, "", "a", 0, -7, 2.0, 2**53 - 1, 1 - 2**53, [], {}]
+    inexact = [None, 1.5, 2**53, -(2**53), 2.0**53, math.inf, math.nan, len, {1: 2}]
+    for one, other in itertools.product(held_as, repeat=2):
+        assert all(representable(one(other(value))) for value in exact)
+        assert not any(representable(one(other(value))) for value in inexact)
+
+
+def test_states_are_read_by_the_names_the_code_writes_after_it():
+    codes = {
+        "$states.input.a": {("input", "a")},
+        "$states.context.State.Name": {("context", "State", "Name")},
+        "$states.input & $states.context.Task": {("input",), ("context", "Task")},
+        # A path is read up to the first step that is no name.
+        "$states": {()},
+        "$states[0].input": {()},
+        "$states.context.(Execution)": {("context",)},
+        "'$states.input'": set(),
+        "$x.states": set(),
+    }
+    for (code, read), forms in itertools.product(codes.items(), NESTED):
+        assert states_read(held(code, forms)) == read, held(code, forms)
+    for code in BROKEN:
+        assert states_read(code) == ({()} if "$states" in code else set())
+
+
+def test_only_the_whole_input_is_unsupported_where_an_item_is_given():
+    codes = {
+        "foo": ["foo"],
+        "$": ["$"],
+        "foo & bar": ["foo", "bar"],
+        "foo.bar": ["foo"],
+        "foo[bar]": ["foo"],
+        "$x.foo": [],
+        "$$": ["$$"],
+        "$x[$$ = foo]": ["$$"],
+        "$count([foo, $$, $])": ["foo", "$$", "$"],
+    }
+    for (code, found), form in itertools.product(codes.items(), FORMS):
+        tree = node_of(form.around(code))
+        times_written = form.code.count("HERE")
+        whole = [name for name in found if name == "$$"]
+        alone = whole if form.item else found
+        assert list(references(tree, False)) == alone * times_written
+        assert list(references(tree, True)) == whole * times_written
+
+
+# The built-in functions whose documentation says that the first argument, left
+# out, is the context: those of one argument, and calls of the others that
+# leave it out, with one that writes it.
+FILLED = {
+    "string": ("", "$s"),
+    "length": ("", "$s"),
+    "trim": ("", "$s"),
+    "uppercase": ("", "$s"),
+    "lowercase": ("", "$s"),
+    "number": ("", "'1'"),
+    "floor": ("", "1"),
+    "ceil": ("", "1"),
+    "abs": ("", "1"),
+    "sqrt": ("", "1"),
+    "boolean": ("", "$s"),
+    "not": ("", "$s"),
+    "keys": ("", "{}"),
+    "spread": ("", "{}"),
+    "base64encode": ("", "$s"),
+    "base64decode": ("", "$s"),
+    "encodeUrl": ("", "$s"),
+    "encodeUrlComponent": ("", "$s"),
+    "decodeUrl": ("", "$s"),
+    "decodeUrlComponent": ("", "$s"),
+    "substring": ("1", "'a', 1, 2"),
+    "substringBefore": ("'a'", "'a', 'b'"),
+    "substringAfter": ("'a'", "'a', 'b'"),
+    "contains": ("'a'", "'a', 'b'"),
+    "split": ("'a'", "'a', 'b'"),
+    "match": ("/a/", "'a', /b/"),
+    "replace": ("'a', 'b'", "'a', 'b', 'c'"),
+    "pad": ("1", "'a', 1"),
+    "formatNumber": ("'0'", "1, '0'"),
+    "formatInteger": ("'0'", "1, '0'"),
+    "parseInteger": ("'0'", "'1', '0'"),
+    "formatBase": ("", "1, 2"),
+    "round": ("", "1, 2"),
+    "power": ("2", "1, 2"),
+    "lookup": ("'a'", "{}, 'a'"),
+    "each": ("function($v) { $v }", "{}, function($v) { $v }"),
+    "toMillis": ("", "'a', 'b'"),
+    "fromMillis": ("", "1, 'a', 'b'"),
+}
+UNFILLED = ["count", "sum", "map", "filter", "exists", "type", "append", "now"]
+
+
+def symbols(arguments: str) -> tuple[str, ...]:
+    """What each argument written out is, as may_fill takes it."""
+    call = node_of(f"$f({arguments})")
+    assert call.arguments is not None
+    return tuple(symbols_of(argument) for argument in call.arguments)
+
+
+def test_a_function_takes_the_context_where_its_documentation_says():
+    found = filled_from_context()
+    assert set(FILLED) <= set(found)
+    assert not set(UNFILLED) & set(found)
+
+
+def test_an_argument_left_out_may_be_filled_and_one_written_is_not():
+    for name, (left_out, given) in FILLED.items():
+        assert may_fill(name, symbols(left_out)), name
+        assert not may_fill(name, symbols(given)), name
+        # An argument that may be anything may leave it out too.
+        for k in range(len(symbols(left_out))):
+            widened = list(symbols(left_out))
+            widened[k] = SYMBOLS
+            assert may_fill(name, tuple(widened)), name
+
+
+def test_the_symbols_of_code_have_that_of_every_value_it_gives():
+    kinds = {str: "s", bool: "b", int: "n", float: "n", dict: "o"}
+    exact = ["1", "1.5", "'a'", "true", "[1]", "[]", "{'a': 1}", "'a' & 1"]
+    exact += ["true and false", "false or true"]
+    others = ["1 + 2", "-(1)", "1 = 2", "1 < 2", "1 in [1]", "$count([1])"]
+    others += ["(1; 'a')", "true ? 'a' : 1", "{'a': 'b'}.a"]
+    for code in [*exact, *others]:
+        value = jsonata.Jsonata(code).evaluate(None)
+        found = symbols_of(node_of(code))
+        symbol = "a" if isinstance(value, list) else kinds[type(value)]
+        assert symbol in found, code
+        assert set(found) <= set(SYMBOLS)
+        assert (len(found) == 1) == (code in exact), code
+    assert {symbols_of(node_of(c)) for c in ["/a/", "function($v) { $v }"]} == {"f"}
+    # What is only known when it is evaluated may be anything.
+    for code in ["$x", "$x.a", "$f(1)", "null"]:
+        assert symbols_of(node_of(code)) == SYMBOLS
+
+
+def test_an_argument_is_filled_from_the_context_unless_an_item_is_given():
+    for (code, (alone, given)), form in itertools.product(CONTEXT.items(), FORMS):
+        tree = node_of(form.around(code))
+        expected = given if form.item else alone
+        assert any(filling(tree, False, False)) == expected
+        assert any(filling(tree, True, False)) == given
+    # ~> writes the first argument before those of the call it is applied to.
+    applied = {"$string()": False, "$pad(-10)": False, "$substring(1, 2)": False}
+    applied |= {"$substring(1)": True, "$contains($string())": True}
+    for code, fills in applied.items():
+        assert any(filling(node_of(code), False, True)) == fills
+        assert any(filling(node_of(f"$s ~> {code}"), False, False)) == fills
+
+
+def test_a_step_binds_the_names_written_after_it():
+    binding = {"": set(), "@$e": {"e"}, "#$j": {"j"}, "@$e#$j": {"e", "j"}}
+    for (first, one), (second, other) in itertools.product(binding.items(), repeat=2):
+        second = second.replace("$", "$o_")
+        steps = node_of(f"$xs{first}.ys{second}.($e + $w)").steps
+        assert steps is not None
+        assert [set(binds(step)) for step in steps] == [
+            one,
+            {f"o_{name}" for name in other},
+            set(),
+        ]
+
+
+def test_the_nodes_right_under_one_are_what_is_written_in_it():
+    codes = {
+        "1": [],
+        "$a": [],
+        "$a + 1": ["a", 1],
+        "[1, $a, 's']": [1, "a", "s"],
+        "{'k': $a, 'l': 2}": ["k", "a", "l", 2],
+        "$f($a, 1)": ["f", "a", 1],
+        "$a ? 1 : 2": ["a", 1, 2],
+        "$a.b.c": ["a", "b", "c"],
+        # Not what is under those in turn.
+        "$a + ($b * 2)": ["a", None],
+    }
+    for code, values in codes.items():
+        found = [node.value for node in children(node_of(code))]
+        assert sorted(map(str, found)) == sorted(map(str, values)), code
+    for skipped, left in [("lhs", [1]), ("rhs", ["a"]), ("steps", ["a", 1])]:
+        tree = node_of("$a + 1")
+        assert [node.value for node in children(tree, skipped)] == left
+    assert list(children(node_of("$a + 1"), "lhs", "rhs")) == []
+
+
+def test_the_nodes_within_a_field_are_found_in_order_in_any_nesting():
+    one, two, three = node_of("1"), node_of("2"), node_of("3")
+    fields: list[tuple[object, list[Parser.Symbol]]] = [
+        (one, [one]),
+        ([], []),
+        ([one, two], [one, two]),
+        ((one, [two, (three,)]), [one, two, three]),
+        ([[one, two], [three, one]], [one, two, three, one]),
+        ([None, "1", one, 2, {"k": two}], [one]),
+        ("text", []),
+        (None, []),
+    ]
+    for (field, found), (other, more) in itertools.product(fields, repeat=2):
+        assert list(within(field)) == found
+        assert list(within([field, (other,)])) == [*found, *more]

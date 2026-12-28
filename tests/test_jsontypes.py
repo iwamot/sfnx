@@ -19,7 +19,9 @@ from sfnx.jsontypes import (
     Type,
     annotation,
     article,
+    elements,
     exclude,
+    holds_no_items,
     of,
     restrict,
     structure,
@@ -283,3 +285,35 @@ def test_a_field_has_the_type_of_the_values_under_it():
         if isinstance(value, dict) and admits(declared, value):
             for key, item in value.items():
                 assert admits(declared.field(key), item), (declared, value)
+
+
+def test_a_type_holds_no_items_where_it_admits_no_array_with_any():
+    for declared in TYPES:
+        items = [v for v in VALUES if isinstance(v, list) and v]
+        assert holds_no_items(declared) == (not any(admits(declared, v) for v in items))
+
+
+def test_the_elements_of_a_join_are_those_of_each_side_that_has_the_kind():
+    for one, other in itertools.product(TYPES, repeat=2):
+        for name, held in [(ARRAY, "items"), (OBJECT, "values")]:
+            sides = [(side, getattr(side, held)) for side in (one, other)]
+            found = elements(one, other, name, sides[0][1], sides[1][1])
+            having = [inner for side, inner in sides if name in side.kinds]
+            for value in VALUES:
+                if any(admits(inner, value) for inner in having):
+                    assert admits(found, value)
+                elif len(having) == 1:
+                    # A side without the kind says nothing of its elements.
+                    assert not admits(found, value)
+
+
+def test_a_structure_admits_the_objects_whose_fields_are_of_their_types():
+    members: list[Type | None] = [NUM, STR, NUL, None, of(ARRAY, items=NUM)]
+    for a, b in itertools.product(members, repeat=2):
+        declared = structure(("a", a), ("b", b))
+        assert declared.kind == OBJECT
+        for one, other in itertools.product(VALUES, repeat=2):
+            held = {"a": one, "b": other}
+            assert admits(declared, held) == (admits(a, one) and admits(b, other))
+        assert declared.field("c") is None
+    assert not any(admits(structure(), v) for v in VALUES if kind(v) != OBJECT)
