@@ -6,11 +6,12 @@ import itertools
 
 import pytest
 
-from sfnx.compiler import Flow, Scope
+from sfnx.compiler import Flow, Pending, Scope
 from sfnx.diagnostics import CompileError
-from sfnx.expressions import expression
+from sfnx.expressions import Expr, expression, literal
 from sfnx.graph import Graph
 from sfnx.jsontypes import NULL, NUMBER, of
+from sfnx.locations import Origin
 from sfnx.module import module
 
 
@@ -63,3 +64,48 @@ def test_a_flow_is_narrowed_in_the_types_proven_and_in_nothing_else():
             found.functions["f"] = ast.parse("def f(): pass").body[0]
             found.partial.clear()
             assert start == given
+
+
+def test_pending_assignments_are_what_was_assigned_last_in_that_order():
+    named, other = ast.parse("a = 1\nb = 2").body
+    ways: list[tuple[str, ast.stmt, Expr | None]] = [
+        ("a", named, literal("in the state")),
+        ("a", other, None),
+        ("b", named, None),
+        ("b", other, literal("in the state")),
+    ]
+    for size in range(1, 5):
+        for given in itertools.product(ways, repeat=size):
+            pending = Pending(named=("Name", named))
+            for number, (name, statement, elsewhere) in enumerate(given):
+                before = copy.deepcopy(pending.values)
+                added = pending.adding(
+                    name,
+                    literal(number),
+                    statement,
+                    Origin(statement, str(number)),
+                    statement,
+                    folded=elsewhere,
+                    caught=elsewhere,
+                )
+                assert pending.values == before
+                pending = added
+            names = [name for name, _, _ in given]
+            last = {name: at for at, name in enumerate(names)}
+            in_order = sorted(last, key=lambda name: last[name])
+            assert [*pending.values.items()] == [
+                (name, literal(last[name])) for name in in_order
+            ]
+            assert pending.first == names[0]
+            assert pending.node is given[0][1]
+            assert [o.role for o in pending.origins] == [*map(str, range(size))]
+            assert pending.own == {n for n, by, _ in given if by is named}
+            # What a name took before is not left where the new value cannot go.
+            for elsewhere in [pending.folded, pending.caught]:
+                assert elsewhere.keys() == {n for n in last if given[last[n]][2]}
+
+
+def test_assignments_wait_once_there_is_one():
+    assert not Pending()
+    assert not Pending(remarks=("why",), named=("Name", ast.Pass()))
+    assert Pending({"a": literal(None)})

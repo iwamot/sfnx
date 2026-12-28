@@ -257,6 +257,67 @@ class Result:
     remark: str | None
 
 
+@dataclass(frozen=True)
+class Pending:
+    """The assignments that wait to share one Pass, in the order their values
+    are evaluated."""
+
+    values: Mapping[str, Expr] = field(default_factory=dict)
+    # The name assigned first, which names their Pass: a name assigned again
+    # moves to where it is written now.
+    first: str | None = None
+    node: ast.AST | None = None
+    origins: tuple[Origin, ...] = ()
+    # The comments above them, for the Pass they share.
+    remarks: tuple[str, ...] = ()
+    # The name a `# state:` comment gives their Pass and the statement it is
+    # written on, which starts the Pass, and the names that statement assigns.
+    named: tuple[str, ast.stmt] | None = None
+    own: frozenset[str] = frozenset()
+    # The values as the Assign of the Task, Parallel or Map just added reads
+    # them, for those that can go in it.
+    folded: Mapping[str, Expr] = field(default_factory=dict)
+    # The values as the Assign of the catchers that lead to an except clause
+    # reads them, with the error as $states.errorOutput.
+    caught: Mapping[str, Expr] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+    def adding(
+        self,
+        name: str,
+        value: Expr,
+        node: ast.AST,
+        origin: Origin,
+        statement: ast.stmt | None,
+        folded: Expr | None = None,
+        caught: Expr | None = None,
+    ) -> "Pending":
+        """These and one more, which statement assigns: name takes value,
+        which reads as folded in the state just added and as caught in the
+        catchers, None where it cannot go there. A name assigned again is
+        evaluated where it is written now, and what it took before goes."""
+
+        def taking(
+            values: Mapping[str, Expr], given: Expr | None
+        ) -> Mapping[str, Expr]:
+            others = {n: v for n, v in values.items() if n != name}
+            return others if given is None else {**others, name: given}
+
+        owns = self.named is not None and self.named[1] is statement
+        return replace(
+            self,
+            values=taking(self.values, value),
+            first=self.first if self.values else name,
+            node=self.node or node,
+            origins=(*self.origins, origin),
+            own=self.own | {name} if owns else self.own,
+            folded=taking(self.folded, folded),
+            caught=taking(self.caught, caught),
+        )
+
+
 @dataclass
 class Handler:
     """An except clause. Each Catch that leads to it adds the flow from the
@@ -328,22 +389,13 @@ class Checkpoint:
     bindings: dict[str, Expr]
     declared: dict[str, Type]
     partial: set[str]
-    pending: dict[str, Expr]
-    pending_first: str | None
-    pending_node: ast.AST | None
-    pending_origins: list[Origin]
-    pending_remarks: list[str]
-    # What `# state:` comments name: the Pass of the pending assignments, and
-    # the statement being compiled.
-    pending_name: str | None
-    pending_named: tuple[ast.stmt, set[str]] | None
+    pending: Pending
+    # What a `# state:` comment names the statement being compiled.
     naming: tuple[str, ast.stmt] | None
     remark: str | None
-    # The state a return can end with, its fields at the checkpoint, and the
-    # pending values as it reads them.
+    # The state a return can end with, and its fields at the checkpoint.
     result: Result | None
     resulted: dict[str, object]
-    folded: dict[str, Expr]
     hidden: set[str]
     names: set[str]
     labels: set[str]
@@ -408,23 +460,13 @@ class Scope:
         # assignment of the name, as if written on it.
         self.announced: dict[str, Type] = {}
         # Independent assignments wait here to share one Pass.
-        self.pending: dict[str, Expr] = {}
-        # The name assigned first, which names their Pass: a name assigned
-        # again moves to where it is written now.
-        self.pending_first: str | None = None
-        self.pending_node: ast.AST | None = None
-        self.pending_origins: list[Origin] = []
-        # The comments above the pending assignments, for the Pass they share,
-        # and the comment of the statement being compiled, for the first state
-        # it adds.
-        self.pending_remarks: list[str] = []
+        self.pending = Pending()
+        # The comment of the statement being compiled, for the first state it
+        # adds.
         self.remark: str | None = None
         # The name a `# state:` comment gives the statement being compiled,
-        # until the state it makes takes it, and the name of the Pass of the
-        # pending assignments, which a named assignment starts.
+        # until the state it makes takes it.
         self.naming: tuple[str, ast.stmt] | None = None
-        self.pending_name: str | None = None
-        self.pending_named: tuple[ast.stmt, set[str]] | None = None
         # The body of a while True leads back to the first state it adds, so
         # until it adds one, what it assigns cannot go in a state before it.
         self.opening = False
@@ -433,12 +475,6 @@ class Scope:
         # The Task, Parallel or Map just added, until another state or a flush
         # follows it; while it lasts, control is right after it.
         self.result: Result | None = None
-        # The pending values as the Assign of that state reads them, for those
-        # that can go in it.
-        self.folded: dict[str, Expr] = {}
-        # The pending values as the Assign of the catchers that lead to an
-        # except clause reads them, with the error as $states.errorOutput.
-        self.caught: dict[str, Expr] = {}
         self.loops: list[Loop] = []
         # The functions called directly whose bodies are being compiled here,
         # innermost last.
@@ -548,50 +584,40 @@ class Scope:
         holding = self.holds_pending()
         result = self.following()
         self.result = None
-        folded, self.folded = self.folded, {}
-        caught, self.caught = self.caught, {}
-        if not self.pending:
+        pending, self.pending = self.pending, Pending()
+        if not pending:
             return
-        assert self.pending_node is not None and self.pending_first is not None
-        pending = self.pending
+        assert pending.node is not None and pending.first is not None
         # A Pass that only moves a loop on is named after that, as its counter
         # already names the Pass that starts the loop.
-        stepping = all(o.role == "loop step" for o in self.pending_origins)
-        first = "next" if stepping else self.pending_first
+        stepping = all(o.role == "loop step" for o in pending.origins)
+        first = "next" if stepping else pending.first
         assign: dict[str, object] = {
-            self.spelling(k): value for k, value in pending.items()
+            self.spelling(k): value for k, value in pending.values.items()
         }
-        node = self.pending_node
-        origins = self.pending_origins
-        remarks = self.pending_remarks
-        named = self.pending_name
-        own = self.pending_named[1] if self.pending_named is not None else set()
-        self.pending = {}
-        self.pending_first = None
-        self.pending_node = None
-        self.pending_origins = []
-        self.pending_remarks = []
-        self.pending_name = None
-        self.pending_named = None
-        if named is not None:
+        node = pending.node
+        origins = [*pending.origins]
+        remarks = [*pending.remarks]
+        if pending.named is not None:
             # A named assignment keeps a Pass of its own.
             state: dict[str, object] = {
                 "Type": "Pass",
                 "Assign": assign,
-                NAMED_ASSIGNS: sorted(self.spelling(n) for n in own),
+                NAMED_ASSIGNS: sorted(self.spelling(n) for n in pending.own),
             }
             if remarks:
                 state = commented(state, "\n".join(remarks))
-            self.insert(named, state, node, origins, True)
+            self.insert(pending.named[0], state, node, origins, True)
             return
         if holding:
             assert result is not None
-            self.result = self.fold(result, folded, origins, remarks)
+            self.result = self.fold(result, pending.folded, origins, remarks)
             return
         if self.choosing():
             # Right after an except clause, the catchers assign the error, so
             # the assignments read it as the error output they assign.
-            values = caught if caught.keys() == pending.keys() else pending
+            same = pending.caught.keys() == pending.values.keys()
+            values = pending.caught if same else pending.values
             if self.spread(values, origins, remarks):
                 return
         state: dict[str, object] = {"Type": "Pass", "Assign": assign}
@@ -602,7 +628,7 @@ class Scope:
     def fold(
         self,
         result: Result,
-        folded: dict[str, Expr],
+        folded: Mapping[str, Expr],
         origins: list[Origin],
         remarks: list[str],
     ) -> Result:
@@ -637,7 +663,10 @@ class Scope:
         return "Type" not in container or key == "Default"
 
     def spread(
-        self, pending: dict[str, Expr], origins: list[Origin], remarks: list[str]
+        self,
+        pending: Mapping[str, Expr],
+        origins: list[Origin],
+        remarks: list[str],
     ) -> bool:
         """Assignments where paths join, each in the Assign of the last state
         or Choice rule on every path, instead of a Pass after them, as a
@@ -709,15 +738,17 @@ class Scope:
         node: ast.AST,
         origin: Origin,
         folded: Expr | None = None,
+        caught: Expr | None = None,
     ) -> None:
         """A value for the Pass the pending assignments share, and where in the
         source it comes from. Right after a Task, a Parallel or a Map, a value
         that reads nothing pending and nothing the state assigns reads the same
         in the state's Assign, so it may go there, as flush decides. An
         assignment that reads what the state assigns gives how it reads there
-        as folded. What an earlier assignment of the name put there goes, as
-        the new value replaces it: a, b = b, a would read a's new value in
-        place of the one the state assigned."""
+        as folded, and one right after an except clause how it reads in the
+        catchers as caught. What an earlier assignment of the name put there
+        goes, as the new value replaces it: a, b = b, a would read a's new
+        value in place of the one the state assigned."""
         if (
             self.naming is not None
             and self.naming[1] is self.current
@@ -728,33 +759,27 @@ class Scope:
         ):
             # A named assignment starts the Pass it names.
             self.flush()
-            self.pending_name = self.naming[0]
-            self.pending_named = (self.naming[1], set())
+            self.pending = Pending(named=self.naming)
             self.naming = None
-        if self.pending_named is not None and self.pending_named[0] is self.current:
-            self.pending_named[1].add(name)
-        self.folded.pop(name, None)
         result = self.following()
-        if folded is not None:
-            self.folded[name] = folded
-        elif (
-            result is not None
-            and not value.variables & (self.pending.keys() | result.values.keys())
+        if (
+            folded is None
+            and result is not None
+            and not value.variables
+            & (self.pending.values.keys() | result.values.keys())
             and not value.volatile
         ):
-            self.folded[name] = value
-        # A name assigned again is evaluated where it is written now.
-        if not self.pending:
-            self.pending_first = name
-        self.pending.pop(name, None)
-        self.pending[name] = value
-        self.pending_node = self.pending_node or node
-        self.pending_origins.append(origin)
+            folded = value
+        self.pending = self.pending.adding(
+            name, value, node, origin, self.current, folded, caught
+        )
 
     def hold_remark(self) -> None:
         """The comment of an assignment waits for the Pass it will share."""
         if self.remark is not None:
-            self.pending_remarks.append(self.remark)
+            self.pending = replace(
+                self.pending, remarks=(*self.pending.remarks, self.remark)
+            )
             self.remark = None
 
     def materialize(
@@ -1463,17 +1488,17 @@ class Scope:
         # undefined, such as one written in the source, has nothing to
         # evaluate, so the new value takes its place, and so does one that
         # another pending name holds whole, which still evaluates it.
-        first = self.pending.get(name)
-        others = [v for n, v in self.pending.items() if n != name]
+        first = self.pending.values.get(name)
+        others = [v for n, v in self.pending.values.items() if n != name]
         if (
             first is not None
             and not replaceable(first, value, self.spelling(name))
             and not kept(first, others)
         ):
             self.flush()
-        reads = sorted(value.variables & self.pending.keys())
-        if reads and not any(self.pending[read].volatile for read in reads):
-            values = {r: self.pending[r] for r in reads}
+        reads = sorted(value.variables & self.pending.values.keys())
+        if reads and not any(self.pending.values[read].volatile for read in reads):
+            values = {r: self.pending.values[r] for r in reads}
             substituted = self.read_as(value_node, values)
             bound = self.bound_reads(value, values)
             if bound:
@@ -1486,15 +1511,15 @@ class Scope:
                     substituted = binding
             # jsonata() reads a variable by its name, which no expression
             # replaces.
-            if not substituted.variables & self.pending.keys():
+            if not substituted.variables & self.pending.values.keys():
                 value = substituted
-        if value.variables & self.pending.keys():
+        if value.variables & self.pending.values.keys():
             self.flush()
             reads = []
         result = self.following()
         folded = None
-        if result is not None and all(read in self.folded for read in reads):
-            values = {r: self.folded[r] for r in reads}
+        if result is not None and all(read in self.pending.folded for read in reads):
+            values = {r: self.pending.folded[r] for r in reads}
             substituted = {**result.values, **values}
             folded = self.read_result(Result({}, substituted, [], None), value_node)
             plain = self.read_result(Result({}, result.values, [], None), value_node)
@@ -1510,12 +1535,12 @@ class Scope:
                     )
                     if shorter(binding, folded):
                         folded = binding
-        error = self.catching()
-        if error is not None and all(read in self.caught for read in reads):
+        error, caught_value = self.catching(), None
+        if error is not None and all(read in self.pending.caught for read in reads):
             error_output = expression("$states.errorOutput", type=ERROR_OUTPUT)
-            substituted = {error: error_output, **{r: self.caught[r] for r in reads}}
-            self.caught[name] = self.read_as(value_node, substituted)
-        self.defer(name, value, target, self.here(), folded)
+            values = {r: self.pending.caught[r] for r in reads}
+            caught_value = self.read_as(value_node, {error: error_output, **values})
+        self.defer(name, value, target, self.here(), folded, caught_value)
         self.hold_remark()
         self.bindings[name] = self.variable(name, known, value.boolean)
         self.partial.discard(name)
@@ -1548,7 +1573,7 @@ class Scope:
                 # Each name reads the value again, and evaluating it again
                 # would give other items, so the names take the value the
                 # state before them kept, evaluated once as written.
-                if whole.variables & self.pending.keys():
+                if whole.variables & self.pending.values.keys():
                     self.flush()
                 copy = self.fresh(f"{self.spelling(names[0])}_items", target)
                 self.defer(copy, whole, target, self.here())
@@ -1576,7 +1601,10 @@ class Scope:
                 values = shared
             else:
                 reads = frozenset().union(*(v.variables for v in values))
-                if set(names) & self.pending.keys() or reads & self.pending.keys():
+                if (
+                    set(names) & self.pending.values.keys()
+                    or reads & self.pending.values.keys()
+                ):
                     self.flush()
             for name, value in zip(names, values, strict=True):
                 self.defer(name, value, target, self.here())
@@ -1596,16 +1624,16 @@ class Scope:
         replace. None where they cannot, and need a state of their own."""
         read = []
         for node, value in zip(nodes, values, strict=True):
-            reads = sorted(value.variables & self.pending.keys())
-            if any(self.pending[r].volatile for r in reads):
+            reads = sorted(value.variables & self.pending.values.keys())
+            if any(self.pending.values[r].volatile for r in reads):
                 return None
             if reads:
-                value = self.read_as(node, {r: self.pending[r] for r in reads})
-                if value.variables & self.pending.keys():
+                value = self.read_as(node, {r: self.pending.values[r] for r in reads})
+                if value.variables & self.pending.values.keys():
                     return None
             read.append(value)
         for name, value in zip(names, values, strict=True):
-            first = self.pending.get(name)
+            first = self.pending.values.get(name)
             others = [v for n, v in zip(names, read, strict=True) if n != name]
             if (
                 first is not None
@@ -1642,8 +1670,8 @@ class Scope:
         a Task, a Parallel or a Map that can hold them, the return is left to
         end_with_result, which ends on that state; after one that cannot, as
         a Catch would take their failure, the Succeed reads them as well."""
-        pending = self.pending
-        if not pending or self.holds_pending() or self.pending_name is not None:
+        pending = self.pending.values
+        if not pending or self.holds_pending() or self.pending.named is not None:
             return False
         if any(self.makes_state(n) for n in ast.walk(value_node)):
             return False
@@ -1666,15 +1694,15 @@ class Scope:
         result = self.following()
         if result is None:
             return False
-        folded = list(self.folded.values())
+        folded = list(self.pending.folded.values())
         return (
             not self.opening
-            and self.folded.keys() == self.pending.keys()
+            and self.pending.folded.keys() == self.pending.values.keys()
             and not refused(failure_escapes(result.state, folded), "fold")
             and self.holds_still(folded)
         )
 
-    def fails_in_place(self, value_node: ast.expr, pending: dict[str, Expr]) -> bool:
+    def fails_in_place(self, value_node: ast.expr, pending: Mapping[str, Expr]) -> bool:
         """Whether a return that reads the pending values as their expressions,
         in the place of the assignments, fails where Python does, which
         evaluates each even when the return does not read it: each neither
@@ -1688,7 +1716,7 @@ class Scope:
         spelled = {self.spelling(name): value for name, value in pending.items()}
         return not refused(failure_kept(code, spelled), "return_pending")
 
-    def read_by_name(self, value_node: ast.expr, pending: dict[str, Expr]) -> bool:
+    def read_by_name(self, value_node: ast.expr, pending: Mapping[str, Expr]) -> bool:
         """Whether a value reads a pending variable where no expression can
         take its place, as the text of jsonata() reads a variable by its
         name. A pending expression that reads its own name, as that of
@@ -1704,13 +1732,9 @@ class Scope:
         """Clear the pending assignments for a state that ends the path in
         their place, which carries their comments and where they come from,
         before origins, its own."""
-        remarks = [*self.pending_remarks, self.remark]
-        located = [*self.pending_origins, *origins]
-        self.pending = {}
-        self.pending_first = None
-        self.pending_node = None
-        self.pending_origins = []
-        self.pending_remarks = []
+        remarks = [*self.pending.remarks, self.remark]
+        located = [*self.pending.origins, *origins]
+        self.pending = Pending()
         self.remark = "\n".join(r for r in remarks if r) or None
         return located
 
@@ -2270,11 +2294,11 @@ class Scope:
                 scope.claim(parameter.arg, parameter)
             else:
                 self.check_variable(parameter.arg, parameter)
-        scope.pending = pending
-        scope.pending_first = next(iter(pending), None)
-        scope.pending_node = function if pending else None
         if pending:
-            scope.pending_origins = [Origin(function, "parameters", header=True)]
+            origin = Origin(function, "parameters", header=True)
+            scope.pending = Pending(
+                pending, first=next(iter(pending)), node=function, origins=(origin,)
+            )
         # What the first state binds is the function's to assign.
         scope.assigned |= pending.keys()
         return self.run_child(scope, function)
@@ -2544,8 +2568,8 @@ class Scope:
         Cause that fails or reads another value would not be the one written.
         The Fail's cause and where it comes from in the source, or False where
         the Pass stays."""
-        pending = self.pending
-        if not pending or self.pending_name is not None:
+        pending = self.pending.values
+        if not pending or self.pending.named is not None:
             return False
         read = self.read_with({}, message).variables if message is not None else set()
         if not all(
@@ -2801,18 +2825,11 @@ class Scope:
             dict(self.bindings),
             dict(self.declared),
             set(self.partial),
-            dict(self.pending),
-            self.pending_first,
-            self.pending_node,
-            list(self.pending_origins),
-            list(self.pending_remarks),
-            self.pending_name,
-            self.pending_named and (self.pending_named[0], set(self.pending_named[1])),
+            self.pending,
             self.naming,
             self.remark,
             self.result,
             dict(self.result.state) if self.result else {},
-            dict(self.folded),
             set(self.hidden),
             set(self.graph.names),
             set(self.labels),
@@ -2838,17 +2855,10 @@ class Scope:
         self.declared = dict(saved.declared)
         self.partial.clear()
         self.partial.update(saved.partial)
-        self.pending = dict(saved.pending)
-        self.pending_first = saved.pending_first
-        self.pending_node = saved.pending_node
-        self.pending_origins = list(saved.pending_origins)
-        self.pending_remarks = list(saved.pending_remarks)
-        self.pending_name = saved.pending_name
-        self.pending_named = saved.pending_named
+        self.pending = saved.pending
         self.naming = saved.naming
         self.remark = saved.remark
         self.result = saved.result
-        self.folded = dict(saved.folded)
         if saved.result is not None:
             saved.result.state.clear()
             saved.result.state.update(saved.resulted)
@@ -3133,7 +3143,7 @@ class Scope:
         loop keeps the value it started with, as Python does."""
         if not (items.variables & assigned or items.volatile):
             return items
-        if items.variables & self.pending.keys():
+        if items.variables & self.pending.values.keys():
             self.flush()
         copy = self.fresh(f"{self.spelling(target)}_items", node)
         self.defer(copy, items, node, starting(node))
@@ -3153,7 +3163,7 @@ class Scope:
         the program's own name, which may have a value pending: the 0 takes
         its place where that value leaves nothing to evaluate, and a state of
         its own keeps one that may fail, as Python evaluates it first."""
-        first = self.pending.get(counter)
+        first = self.pending.values.get(counter)
         if first is not None and not replaceable(
             first, literal(0), self.spelling(counter)
         ):
@@ -3264,19 +3274,19 @@ class Scope:
         start, stop, step = self.translator.range_arguments(node.iter)
 
         def attempt() -> tuple[Loop, dict[str, Type | None]]:
-            if start.variables & self.pending.keys():
+            if start.variables & self.pending.values.keys():
                 self.flush()
             limit = stop
             # The loop assigns its variable too, so a stop that reads it is
             # kept from before the first assignment, as is one that would give
             # another number when it is evaluated again.
             if stop.variables & (assigned | {target}) or stop.volatile:
-                if stop.variables & self.pending.keys():
+                if stop.variables & self.pending.values.keys():
                     self.flush()
                 copy = self.fresh(f"{self.spelling(target)}_stop", node)
                 self.defer(copy, stop, node, starting(node))
                 limit = self.variable(copy, of(NUMBER))
-            first = self.pending.get(target)
+            first = self.pending.values.get(target)
             if first is not None and not replaceable(
                 first, start, self.spelling(target)
             ):

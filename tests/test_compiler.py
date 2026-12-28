@@ -627,6 +627,44 @@ def test_a_function_called_in_an_expression_reads_the_variables_of_the_machine()
         assert testing.run(definition, given).output == names["expected"]
 
 
+def test_a_loop_after_except_starts_where_it_says_whatever_its_variable_held():
+    loops = {
+        "for i in range(3, 5):": [3, 4],
+        "for i in range(n, 0, -1):": [2, 1],
+        "for i, y in enumerate([4, 5]):": [0, 1],
+    }
+    for (loop, expected), held, optimizing in itertools.product(
+        loops.items(), ["i = 7", "i = n", "i = str(e)", "pass"], [False, True]
+    ):
+        source = f"""\
+from sfnx import state_machine, task
+ARN = "arn:aws:states:::lambda:invoke"
+@state_machine
+def main(input):
+    n: int = input["n"]
+    try:
+        task(ARN, {{"FunctionName": "fails"}})
+    except Exception as e:
+        {held}
+        {loop}
+            task(ARN, {{"FunctionName": "called", "Payload": i}})
+"""
+        payloads: list[object] = []
+
+        def tasks(made: testing.Call, payloads=payloads) -> object:
+            arguments = made.arguments
+            assert isinstance(arguments, dict)
+            if arguments["FunctionName"] == "fails":
+                raise testing.Failure("Failed", "why")
+            payloads.append(arguments["Payload"])
+            return None
+
+        definition = emitted(definitions(source, "a.py", False, optimizing)["main"])
+        assert isinstance(definition, dict)
+        testing.run(definition, {"n": 2}, tasks)
+        assert payloads == expected, (loop, held)
+
+
 def test_renamed_statements_do_the_same_under_the_new_names():
     code = "y = x + 1\nz = [x * y for x in [1, 2]]\ntry:\n    q = y / 0\n"
     code += "except ZeroDivisionError as e:\n    x = str(e)\nf = (lambda x: x + y)(3)"
