@@ -156,6 +156,12 @@ class Bound:
 # parallel() and the maps, giving its fields and the type of its result.
 Compose = Callable[[ast.Call, str], tuple[dict[str, object], Type | None]]
 
+# Finds what a call of a function gives, given the variables bound where the call
+# is written: the value its body returns and the argument for each parameter.
+Returned = Callable[
+    [ast.Call, Mapping[str, Expr]], tuple[ast.expr, dict[str, ast.expr]]
+]
+
 COMPOSED = {"parallel": "Parallel", "inline_map": "Map", "distributed_map": "Map"}
 
 # Every function of JSONata 2.0.6 and those Step Functions adds, which a value
@@ -538,10 +544,9 @@ class Translator:
         # argument written for it, for the places that take what is written.
         self.arguments: dict[str, ast.expr] = {}
         # The value a function whose body only returns one returns, called
-        # inside an expression, and the argument written for each parameter.
-        self.returned: Callable[[ast.Call], tuple[ast.expr, dict[str, ast.expr]]] = (
-            lambda call: (call, {})
-        )
+        # inside an expression where the variables given are bound, and the
+        # argument written for each parameter.
+        self.returned: Returned = lambda call, bindings: (call, {})
         # The functions whose value is being written in, innermost last.
         self.inlining: list[str] = []
 
@@ -2815,7 +2820,7 @@ class Translator:
                 "without end; write the repetition as a loop",
                 node,
             )
-        returned, written = self.returned(node)
+        returned, written = self.returned(node, self.bindings)
         passed = {parameter: self.expr(value) for parameter, value in written.items()}
         value = self.returned_value(name, passed, returned)
         if not any(argument.volatile for argument in passed.values()):

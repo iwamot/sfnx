@@ -10,7 +10,7 @@ import operator
 import re
 import symtable
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeGuard
@@ -964,7 +964,7 @@ class Scope:
         parameter reads the argument written for it and each name the body
         assigns is renamed if this scope uses it. Each return gives the
         statement the value the call would, and the paths join after it."""
-        function = self.callee(call)
+        function = self.callee(call, self.bindings)
         written = self.written_arguments(function, call)
         renaming = self.renaming(function)
         body = renamed(function.body, renaming)
@@ -1008,21 +1008,22 @@ class Scope:
             self.partial.discard(name)
 
     def returned_expression(
-        self, call: ast.Call
+        self, call: ast.Call, bindings: Mapping[str, Expr]
     ) -> tuple[ast.expr, dict[str, ast.expr]]:
         """For a call inside an expression, the value a function whose body is
         one return of a value returns, and the argument written for each
         parameter. A body of anything else makes states, which an expression
-        cannot hold."""
-        function = self.callee(call)
+        cannot hold. bindings are the variables bound where the call is
+        written, those of comprehensions and calls around it included."""
+        function = self.callee(call, bindings)
         value = only_return(function)
         if value is None:
             raise CompileError(direct_call(function.name), call)
         return value, self.written_arguments(function, call)
 
-    def callee(self, call: ast.Call) -> ast.FunctionDef:
+    def callee(self, call: ast.Call, bindings: Mapping[str, Expr]) -> ast.FunctionDef:
         """The function a direct call runs, if its body can be compiled in
-        place of the call."""
+        place of the call, where the variables of bindings are bound."""
         assert isinstance(call.func, ast.Name)
         name = call.func.id
         if name in self.partial and name not in self.functions:
@@ -1080,7 +1081,7 @@ class Scope:
                 if isinstance(n, ast.Name)
             }
             for read in sorted(global_names(function) | defaults):
-                if read in self.bindings or read in self.assigned:
+                if read in bindings or read in self.assigned:
                     raise CompileError(
                         f"{name}() reads {read} of the module, and {read} is a "
                         "variable here too; rename the variable",
