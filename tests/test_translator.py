@@ -548,7 +548,11 @@ def test_a_comprehension_binds_one_name():
             "[y for y, z in zip(v, v)]": "zip() is a list here only as",
         },
     )
-    rejected(ast.ListComp, Translator.comprehension, {"[*y for y in w]": "unpacking"})
+    # Only Python 3.15 and later parse [*y for y in w].
+    node = parsed("[y for y in w]")
+    assert isinstance(node, ast.ListComp)
+    node.elt = ast.Starred(node.elt, ast.Load())
+    rejects(functools.partial(knowing().comprehension, node), "unpacking with *")
 
 
 def test_what_is_iterated_is_a_list_or_the_keys_of_a_dict():
