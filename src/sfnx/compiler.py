@@ -5292,7 +5292,7 @@ def both(first: object, second: object, *, first_follows: bool = False) -> objec
     )
 
 
-def fold_start(definition: dict[str, object], enclosing: Enclosing) -> None:
+def fold_start(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """The Pass that starts a machine, a branch or a Map processor, in the
     state after it, as a hand-writer assigns what the input gives in the first
     state: that state reads each value as its expression, and its Assign
@@ -5320,34 +5320,31 @@ def fold_start(definition: dict[str, object], enclosing: Enclosing) -> None:
     Python assigned before a statement that may fail. The Pass is the start
     state as it is when the pass runs, whatever the passes before put in it,
     where nothing leads back to it, as a loop would."""
-    found = start_values(definition)
+    found = start_values(draft.definition())
     if not isinstance(found, tuple):
-        refused(found, "fold_start")
-        return
+        return draft, [] if found is None else [Refusal("fold_start", found)]
     values, kept = found
-    states = definition["States"]
-    start = definition["StartAt"]
-    assert isinstance(states, dict) and isinstance(start, str)
-    opening = states[start]
+    states = dict(draft.states)
+    opening = states.pop(draft.start)
     following = opening["Next"]
-    state = states[following]
-    for key, field_value in list(state.items()):
-        if key != "Comment":
-            state[key] = read_through(field_value, values)
-    enclosing.update(narrow(enclosing, states, following, start))
-    # The substitution wrote the rules and the catchers anew.
-    for i, holder in enumerate(holders_of(state)):
-        own = assigns(holder)
+    assert isinstance(following, str)
+    read = {
+        key: value if key == "Comment" else read_through(value, values)
+        for key, value in states[following].items()
+    }
+
+    def assigning(part: dict[str, object], i: int) -> dict[str, object]:
         taken = {k: v for k, v in assigns(opening).items() if i in kept[k]}
-        if not (taken or own):
-            continue
-        holder["Assign"] = then(taken, own)
+        if not (taken or assigns(part)):
+            return part
         # Each holder describes the assignments, as a Pass would.
-        comment = joined_comments(opening.get("Comment"), holder.get("Comment"))
-        if comment is not None:
-            holder["Comment"] = comment
-    del states[start]
-    definition["StartAt"] = following
+        return commented_with(
+            {**part, "Assign": then(taken, assigns(part))}, opening.get("Comment")
+        )
+
+    states[following] = each_part(read, assigning)
+    enclosing = narrow(draft.enclosing, draft.states, following, draft.start)
+    return replace(draft, start=following, states=states, enclosing=enclosing), []
 
 
 def start_values(
@@ -6152,11 +6149,10 @@ def optimize(definition: dict[str, object], scope: "Scope") -> dict[str, object]
     assert not loose_expressions(definition)
     # Each state knows the try bodies it is in, which narrow and
     # fold_into_catching_tasks read.
-    states = definition["States"]
-    assert isinstance(states, dict) and states.keys() <= scope.enclosing.keys()
+    assert scope_states(definition).keys() <= scope.enclosing.keys()
     if scope.checking:
-        note_reads(definition)
-    start = definition["StartAt"]
+        definition = note_reads(definition)
+    start, states = definition["StartAt"], scope_states(definition)
     assert isinstance(start, str)
     draft = Draft(start, states, scope.enclosing)
     passes: list[Pass] = [
@@ -6164,7 +6160,7 @@ def optimize(definition: dict[str, object], scope: "Scope") -> dict[str, object]
         in_place(thread_choices, "enclosing"),
         drop_dead_assignments,
         in_place(fold_into_catching_tasks, "enclosing"),
-        in_place(fold_start, "enclosing"),
+        fold_start,
         spread_passes,
         in_place(thread_choices, "enclosing", "rounds"),
         merge_choices,
@@ -6211,51 +6207,58 @@ UNREAD = frozenset({"Comment", "Branches", "ItemProcessor"})
 Reaching = dict[str, frozenset[int]]
 
 
-def note_reads(definition: dict[str, object]) -> None:
-    """Number each Assign value of a definition as the assignment it makes,
-    and note on each expression, of each variable it reads, the assignments
+def note_reads(definition: dict[str, object]) -> dict[str, object]:
+    """A definition with each Assign value numbered as the assignment it makes,
+    and with noted on each expression, of each variable it reads, the assignments
     that reach it where it is evaluated: the Python meaning of the read, as
     the states are built, one statement or two to a state. A value written
     out becomes an Expr, which is written out as it was."""
-    states = definition["States"]
-    assert isinstance(states, dict)
-    # The catchers whose way reaches each state, and each catcher's own.
-    ways: dict[int, set[tuple[str, int]]] = {}
+    states = scope_states(definition)
+    # The catchers whose way reaches each part of a state, and each catcher's
+    # own, by the state and which of its parts it is.
+    ways: dict[tuple[str, int], set[tuple[str, int]]] = {}
     for name, state in states.items():
         catchers = state.get("Catch", [])
         assert isinstance(catchers, list)
         for index, catcher in enumerate(catchers):
-            ways.setdefault(id(catcher), set()).add((name, index))
+            ways.setdefault((name, index + 1), set()).add((name, index))
             for reached_name in reached(states, [catcher["Next"]]):
-                for holder, _ in ways_out(states[reached_name]):
-                    ways.setdefault(id(holder), set()).add((name, index))
+                for i, _ in enumerate(holders_of(states[reached_name])):
+                    ways.setdefault((reached_name, i), set()).add((name, index))
     numbers = itertools.count(INITIAL + 1)
-    for state in states.values():
-        for holder, _ in ways_out(state):
-            assign = assigns(holder)
-            excepts = frozenset(ways.get(id(holder), set()))
-            for key, value in assign.items():
-                found = value if isinstance(value, Expr) else assigned_value(value)
-                if found is not None:
-                    number = next(numbers)
-                    assign[key] = replace(found, defines=number, excepts=excepts)
-    entry = reaching(definition)
-    for name, state in states.items():
-        at = entry.get(name)
-        if at is None:
-            continue
 
-        def read(value: Expr, at: Reaching = at) -> Expr:
-            pairs = frozenset(
-                (n, d) for n in names_read(value.code) for d in reaching_of(at, n)
-            )
-            seen = frozenset((n, d) for n, numbers in at.items() for d in numbers)
-            return replace(value, reads=pairs, fails=frozenset({seen}))
+    def numbered(name: str, part: dict[str, object], i: int) -> dict[str, object]:
+        if "Assign" not in part:
+            return part
+        excepts = frozenset(ways.get((name, i), set()))
+        assign = dict(assigns(part))
+        for key, value in assign.items():
+            found = value if isinstance(value, Expr) else assigned_value(value)
+            if found is not None:
+                number = next(numbers)
+                assign[key] = replace(found, defines=number, excepts=excepts)
+        return {**part, "Assign": assign}
 
-        annotated = each_expression(state, read)
-        assert isinstance(annotated, dict)
-        state.clear()
-        state.update(annotated)
+    states = {
+        name: each_part(state, functools.partial(numbered, name))
+        for name, state in states.items()
+    }
+    entry = reaching({**definition, "States": states})
+
+    def read(at: Reaching, value: Expr) -> Expr:
+        pairs = frozenset(
+            (n, d) for n in names_read(value.code) for d in reaching_of(at, n)
+        )
+        seen = frozenset((n, d) for n, numbers in at.items() for d in numbers)
+        return replace(value, reads=pairs, fails=frozenset({seen}))
+
+    annotated = {
+        name: each_expression(state, functools.partial(read, entry[name]))
+        if name in entry
+        else state
+        for name, state in states.items()
+    }
+    return {**definition, "States": annotated}
 
 
 def reaching(definition: dict[str, object]) -> dict[str, Reaching]:
@@ -6571,7 +6574,7 @@ def compile_machine(
         definition = optimize(definition, scope)
     definition = emitted(definition)
     assert isinstance(definition, dict)
-    rename_states(definition, graph.taken)
+    definition = rename_states(definition, graph.taken)
     for scope_definition in machines_in(definition):
         for state in scope_states(scope_definition).values():
             state.pop(NAMED, None)
@@ -6581,7 +6584,7 @@ def compile_machine(
 
 def rename_states(
     definition: dict[str, object], taken: dict[str, tuple[str, str]]
-) -> None:
+) -> dict[str, object]:
     """The states that remain, in the machine and in each branch and Map
     processor, named again in the order their names were taken, as renaming
     says, so a state the passes took out leaves no gap in the serials. A
@@ -6589,19 +6592,21 @@ def rename_states(
     or $eval, which may build one from text, keeps every name."""
     codes = expressions_in(definition)
     if any(reads_the_name(c) or sensitivity(c).dependencies_unknown for c in codes):
-        return
-    scopes = list(machines_in(definition))
-    kept = {name for scope in scopes for name in scope_states(scope)}
+        return definition
+    kept = {name for scope in machines_in(definition) for name in scope_states(scope)}
     renamed = renaming(taken, kept)
-    if not renamed:
-        return
-    for scope in scopes:
-        states = scope_states(scope)
-        redirected = redirect(states, renamed)
-        scope["States"] = {renamed.get(n, n): s for n, s in redirected.items()}
+
+    def with_new_names(scope: dict[str, object]) -> dict[str, object]:
+        states = redirect(scope_states(scope), renamed)
         start = scope["StartAt"]
         assert isinstance(start, str)
-        scope["StartAt"] = renamed.get(start, start)
+        return {
+            **scope,
+            "StartAt": renamed.get(start, start),
+            "States": {renamed.get(name, name): s for name, s in states.items()},
+        }
+
+    return each_scope(definition, with_new_names)
 
 
 def machines_in(scope: dict[str, object]) -> Iterator[dict[str, object]]:
@@ -6613,6 +6618,23 @@ def machines_in(scope: dict[str, object]) -> Iterator[dict[str, object]]:
         for found in [*branches, state.get("ItemProcessor")]:
             if isinstance(found, dict):
                 yield from machines_in(found)
+
+
+def each_scope(
+    scope: dict[str, object],
+    change: Callable[[dict[str, object]], dict[str, object]],
+) -> dict[str, object]:
+    """A definition with change made to it and to each branch and Map processor
+    in it, however deep, an inner one before the one it is in."""
+    states = {}
+    for name, state in scope_states(scope).items():
+        states[name] = dict(state)
+        branches, processor = state.get("Branches"), state.get("ItemProcessor")
+        if isinstance(branches, list):
+            states[name]["Branches"] = [each_scope(b, change) for b in branches]
+        if isinstance(processor, dict):
+            states[name]["ItemProcessor"] = each_scope(processor, change)
+    return change({**scope, "States": states})
 
 
 def scope_states(scope: dict[str, object]) -> dict[str, dict[str, object]]:

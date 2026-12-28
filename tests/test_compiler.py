@@ -39,6 +39,7 @@ from sfnx.compiler import (
     conditional_assignment,
     defined_functions,
     each_expression,
+    each_scope,
     emitted,
     ended,
     ends_as_it_returns,
@@ -1190,9 +1191,9 @@ def test_the_reads_noted_are_those_of_the_assignments_on_a_path():
     """Each path of a machine from its start, with the assignment each
     variable last had on it."""
     for seed in range(120):
-        read = from_asl(machine(seed))
-        assert isinstance(read, dict)
-        note_reads(read)
+        given = from_asl(machine(seed))
+        assert isinstance(given, dict)
+        read = note_reads(given)
         states = read["States"]
         assert isinstance(states, dict)
         entry = reaching(read)
@@ -1223,11 +1224,12 @@ def test_the_reads_noted_are_those_of_the_assignments_on_a_path():
 
 def test_an_expression_is_noted_with_what_reaches_it():
     for seed in range(60):
-        read = from_asl(machine(seed))
-        assert isinstance(read, dict)
-        before = emitted(read)
-        note_reads(read)
-        assert emitted(read) == before
+        given = from_asl(machine(seed))
+        assert isinstance(given, dict)
+        before = copy.deepcopy(given)
+        read = note_reads(given)
+        assert given == before
+        assert emitted(read) == emitted(given)
         entry = reaching(read)
         for name, state in scope_states(read).items():
 
@@ -1294,8 +1296,7 @@ def joining(first: object, then: object) -> dict:
     }
     read = from_asl({"StartAt": "a", "States": states})
     assert isinstance(read, dict)
-    note_reads(read)
-    return read
+    return note_reads(read)
 
 
 def join_the_task(definition: dict) -> None:
@@ -1442,6 +1443,17 @@ def test_every_scope_is_found_at_any_depth():
         assert [scope["StartAt"] for scope in found] == names
 
 
+def test_a_change_is_made_to_every_scope_at_any_depth():
+    for depth in range(4):
+        names: list[str] = []
+        whole = nested(depth, names)
+        before = copy.deepcopy(whole)
+        found = each_scope(whole, lambda scope: {**scope, "seen": scope["StartAt"]})
+        assert whole == before
+        assert [scope.pop("seen") for scope in machines_in(found)] == names
+        assert found == whole
+
+
 def test_the_states_of_a_scope_are_its_own():
     scope = nested(1, [])
     assert scope_states(scope) is scope["States"]
@@ -1459,13 +1471,13 @@ def test_the_states_that_remain_close_the_gaps_of_their_serials():
                 }
                 states["end"] = {"Type": "Succeed", "Output": f"{{% {reads} %}}"}
                 definition: dict[str, object] = {"StartAt": left[0], "States": states}
-                rename_states(definition, taken)
+                before = copy.deepcopy(definition)
+                found = rename_states(definition, taken)
+                assert definition == before
                 new = list(taken)[:size] if reads == "1" else list(left)
-                assert definition["StartAt"] == new[0]
-                assert list(scope_states(definition)) == [*new, "end"]
-                order = [
-                    s["Next"] for s in list(scope_states(definition).values())[:-1]
-                ]
+                assert found["StartAt"] == new[0]
+                assert list(scope_states(found)) == [*new, "end"]
+                order = [s["Next"] for s in list(scope_states(found).values())[:-1]]
                 assert order == [*new[1:], "end"]
 
 
