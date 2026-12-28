@@ -288,6 +288,11 @@ class Checkpoint:
     pending_node: ast.AST | None
     pending_origins: list[Origin]
     pending_remarks: list[str]
+    # What `# state:` comments name: the Pass of the pending assignments, and
+    # the statement being compiled.
+    pending_name: str | None
+    pending_named: tuple[ast.stmt, set[str]] | None
+    naming: tuple[str, ast.stmt] | None
     remark: str | None
     # The state a return can end with, its fields at the checkpoint, and the
     # pending values as it reads them.
@@ -2739,6 +2744,9 @@ class Scope:
             self.pending_node,
             list(self.pending_origins),
             list(self.pending_remarks),
+            self.pending_name,
+            self.pending_named and (self.pending_named[0], set(self.pending_named[1])),
+            self.naming,
             self.remark,
             self.result,
             dict(self.result.state) if self.result else {},
@@ -2773,6 +2781,9 @@ class Scope:
         self.pending_node = saved.pending_node
         self.pending_origins = list(saved.pending_origins)
         self.pending_remarks = list(saved.pending_remarks)
+        self.pending_name = saved.pending_name
+        self.pending_named = saved.pending_named
+        self.naming = saved.naming
         self.remark = saved.remark
         self.result = saved.result
         self.folded = dict(saved.folded)
