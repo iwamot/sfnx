@@ -520,6 +520,37 @@ def test_a_function_is_only_a_return_past_its_docstring():
         assert only_return(function(f"def f():\n    {line}\n")) is None
 
 
+def test_an_argument_can_call_the_function_it_is_given_to():
+    functions = {
+        "one": "    return x",
+        "added": "    return x + 1",
+        "kept": "    y = x\n    return y",
+        "clamped": "    if x > 2:\n        return 2\n    return x",
+    }
+    values = [name for name, body in functions.items() if body.startswith("    return")]
+    lines = [f"def {name}(x: int):\n{body}" for name, body in functions.items()]
+    helpers = "\n".join(lines)
+    for outer, inner, innermost, form, optimizing in itertools.product(
+        functions,
+        values,
+        [*values, None],
+        ["    y = {}\n    return y", "    return {}"],
+        [False, True],
+    ):
+        innermost_call = "k" if innermost is None else f"{innermost}(k)"
+        called = f"{outer}({inner}({innermost_call}))"
+        source = (
+            f"from sfnx import state_machine\n{helpers}\n@state_machine\n"
+            f'def main(input):\n    k: int = input["k"]\n{form.format(called)}\n'
+        )
+        definition = emitted(definitions(source, "app.py", False, optimizing)["main"])
+        assert isinstance(definition, dict)
+        for k in [1, 5]:
+            names: dict[str, object] = {"k": k}
+            exec(f"{helpers}\nexpected = {called}", names)
+            assert testing.run(definition, {"k": k}).output == names["expected"]
+
+
 def test_a_loop_compiled_again_for_wider_types_keeps_the_names_written():
     """acc is only null before the loop. A body that assigns it another type is
     compiled again, and so is one that fails with acc as null."""
