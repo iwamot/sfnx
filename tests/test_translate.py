@@ -39,8 +39,10 @@ from sfnx.translate import (
     TIMEDELTA_UNITS,
     UNPICTURED,
     Bound,
-    Found,
+    Runs,
     Span,
+    StateCall,
+    StatePlace,
     Translator,
     as_fstring,
     called_target,
@@ -67,6 +69,7 @@ from sfnx.translate import (
     operation_arguments,
     parenthesized,
     picture,
+    reads_token,
     retry_option,
     reversed_value,
     settled,
@@ -75,6 +78,8 @@ from sfnx.translate import (
     signed,
     spelled,
     spoken,
+    state_function,
+    state_kind,
     sum_of,
     text,
     unit,
@@ -800,7 +805,7 @@ def around() -> list[Translator]:
     outer = replace(translator(), bindings=bindings)
     item = {"y": of(STRING)}
     block = [("v", literal(1))]
-    return [outer, outer.branch(), outer.within(item), outer.beside(block)]
+    return [outer, outer.within(item), outer.beside(block)]
 
 
 def but_for(one: Translator, other: Translator, *changed: str) -> bool:
@@ -837,13 +842,6 @@ def test_a_part_reads_the_names_it_binds_and_a_function_called_in_it_does_not():
         assert but_for(made, given, "bindings", "hidden")
 
 
-def test_a_part_that_does_not_always_run_differs_in_that_alone():
-    for given in around():
-        made = given.branch()
-        assert made.conditional
-        assert but_for(made, given, "conditional")
-
-
 def test_a_comprehension_reads_its_variables_and_the_others_as_they_were():
     kinds = [of(STRING), None]
     for given, names, kind in itertools.product(
@@ -861,9 +859,8 @@ def test_a_comprehension_reads_its_variables_and_the_others_as_they_were():
         others = before.keys() - names
         assert {n: made.bindings[n] for n in others} == {n: before[n] for n in others}
         assert made.hides([]) >= given.hides([])
-        assert made.comprehending
         assert given.bindings == before
-        assert but_for(made, given, "bindings", "hidden", "inner", "comprehending")
+        assert but_for(made, given, "bindings", "hidden", "inner")
 
 
 def test_narrowing_changes_the_types_proven_and_nothing_else():
@@ -926,17 +923,141 @@ def test_a_value_written_more_than_once_is_the_same_value_each_time():
                 assert read.type == value.type
 
 
-def test_a_statement_gives_the_task_it_holds_and_leaves_no_trace():
-    for given, code in itertools.product(
-        around()[:1], ["x", "[x, y]", "missing", "x + 'a'"]
+# Expressions around a part, and how often each evaluates it.
+AROUND = {
+    "[{0}, 1]": Runs.ONCE,
+    "-{0}['k'][0]": Runs.ONCE,
+    "(1 if {0} else 2)": Runs.ONCE,
+    "({0} if x else 1)": Runs.PERHAPS,
+    "(1 if x else {0})": Runs.PERHAPS,
+    "({0} and x)": Runs.ONCE,
+    "(x or y or {0})": Runs.PERHAPS,
+    "({0} < 1 < 2)": Runs.ONCE,
+    "(1 < {0} < 2)": Runs.ONCE,
+    "(1 < x < {0})": Runs.PERHAPS,
+    "[y for y in {0}]": Runs.ONCE,
+    "[{0} for y in x]": Runs.PER_ITEM,
+    "[z for y in x for z in {0}]": Runs.PER_ITEM,
+    "{{y: {0} for y in x}}": Runs.PER_ITEM,
+    "any(y for y in x if {0})": Runs.PER_ITEM,
+    "sorted({0}, key=lambda y: y)": Runs.ONCE,
+    "sorted(x, key=lambda y: {0})": Runs.AGAIN,
+    "same({0})": Runs.ONCE,
+}
+
+
+def calling_same(body: str = "p") -> Translator:
+    """One where same(p) gives body."""
+    return replace(
+        translator(),
+        names={"task": "sfnx.task", "aws": "sfnx.aws", "uuid": "uuid"},
+        bindings={name: expression(f"${name}") for name in "xy"},
+        is_function=lambda name: name == "same",
+        returned=lambda call, bindings: (parsed(body), {"p": call.args[0]}),
+    )
+
+
+def test_a_call_that_makes_a_state_is_found_with_how_often_it_runs():
+    given = calling_same()
+    for outer, inner in itertools.product(AROUND, repeat=2):
+        code = outer.format(inner.format("task('a', task('b'))"))
+        (place,) = given.state_calls(parsed(code))
+        assert ast.unparse(place.node) == "task('a', task('b'))"
+        assert place.runs is max(AROUND[outer], AROUND[inner])
+        assert not list(given.state_calls(parsed(outer.format(inner.format("len(x)")))))
+        both = given.state_calls(parsed(f"[{code}, aws.sdk.s3.get_object()]"))
+        assert [ast.unparse(p.node)[:4] for p in both] == ["task", "aws."]
+
+
+def test_a_call_in_an_argument_is_found_where_the_parameter_is_read():
+    written = {"n": parsed("[task('a')]"), "x": parsed("task('b')")}
+    given = replace(calling_same(), arguments=written)
+    for outer, runs in AROUND.items():
+        (place,) = given.state_calls(parsed(outer.format("n")))
+        assert ast.unparse(place.node) == "task('a')"
+        assert place.runs is runs
+
+
+def test_a_call_in_a_function_reads_the_arguments_it_is_given():
+    values = {"x": False, "[1, x]": False, "str(uuid.uuid4())": True}
+    for (value, changes), (outer, runs) in itertools.product(
+        values.items(), AROUND.items()
     ):
-        try:
-            _, call = given.statement_value(parsed(code))
-        except CompileError:
-            call = None
-        assert call is None
-        assert given.found == Found()
-        assert not given.accepts_task
+        if "same" in outer:
+            continue
+        given = calling_same("[task(p), x]")
+        node = called(f"same({value})")
+        (place,) = given.called_state_calls(node, "same", Runs.ONCE)
+        assert place.translator.bindings["p"] == given.expr(node.args[0])
+        assert place.runs is (Runs.AGAIN if changes else Runs.ONCE)
+        inside = calling_same(outer.format("task(p)"))
+        (place,) = inside.called_state_calls(node, "same", Runs.ONCE)
+        assert place.runs is max(runs, Runs.AGAIN if changes else Runs.ONCE)
+
+
+def test_only_one_call_that_always_runs_once_can_make_a_state():
+    node = called("aws.sdk.s3.get_object()")
+    for runs, alone in itertools.product(Runs, [True, False]):
+        check = functools.partial(StatePlace(calling_same(), node, runs).check, alone)
+        if runs is Runs.PER_ITEM:
+            rejects(check, "aws.sdk.s3.get_object() in a comprehension")
+        elif runs is Runs.PERHAPS:
+            rejects(check, "aws.sdk.s3.get_object() here would run whether or not")
+        elif runs is Runs.AGAIN or not alone:
+            rejects(check, "one task() or parallel() per line")
+        else:
+            check()
+
+
+def test_a_function_that_makes_a_state_is_told_by_what_it_is():
+    kinds = {
+        "sfnx.task": ("Task", "task"),
+        "sfnx.activity": ("Task", "activity"),
+        "sfnx.aws.sdk.s3.get_object": ("Task", "f"),
+        "sfnx.aws.optimized.sqs.send_message": ("Task", "f"),
+        "sfnx.parallel": ("Parallel", "parallel"),
+        "sfnx.inline_map": ("Map", "inline_map"),
+        "sfnx.distributed_map": ("Map", "distributed_map"),
+    }
+    for target, (kind, function_name) in kinds.items():
+        assert state_kind(target) == kind
+        assert state_function(called("f()"), target) == function_name
+    for target in ["", "task", "sfnx.wait", "sfnx.jsonata", "sfnx.context.get", "json"]:
+        assert state_kind(target) is None
+    for target in ["sfnx.aws.sdk.s3", "sfnx.aws.sdk.s3.errors.f", "sfnx.aws.x.s3.f"]:
+        rejects(
+            functools.partial(state_function, called("f()"), target),
+            "call an operation of a service",
+        )
+
+
+def test_the_call_of_a_statement_reads_as_its_result():
+    given = calling_same()
+    for kind in [None, of(NUMBER), of(ARRAY)]:
+        node = called("task('a')")
+        made = StateCall(node, "a", {}, None, kind)
+        assert replace(given, task=made).expr(node) == made.value
+        assert made.value.code == "$states.result"
+        assert (made.value.type, made.value.defined, made.value.total) == (
+            kind,
+            True,
+            True,
+        )
+        rejects(
+            functools.partial(replace(given, task=made).expr, parsed("task('a')")),
+            "task() makes a Task state",
+        )
+
+
+def test_the_token_is_read_only_where_the_code_reads_it():
+    reads = ["$states.context.Task.Token", "$states.context.Task"]
+    others = ["$states.context", "$states.context.State.Name", '"Task"', "$Task.Token"]
+    others += ['"$states.context.Task.Token"', "$states.input.context.Task"]
+    for code in ["{0}", "[1, {0}]", '{{"a": {0}}}', "$string({0})", "$f({0} & $x)"]:
+        for read in reads:
+            assert reads_token(expression(code.format(read)))
+        for other in others:
+            assert not reads_token(expression(code.format(other)))
 
 
 def test_a_slice_of_text_is_the_characters_python_reads():
