@@ -472,6 +472,42 @@ def test_the_names_of_a_function_are_told_apart_as_python_does():
     assert global_names(node) == {"g", "k", "m", "n", "s", "v"}
 
 
+def test_a_function_called_in_an_expression_reads_no_variable_of_its_caller():
+    """scaled reads the module's rate, which a variable of that name bound
+    around the call would take the place of, whatever binds it."""
+    places = [
+        "[scaled(2) for {0} in xs]",
+        "{{str({0}): scaled(2) for {0} in xs}}",
+        "[scaled(2) for a in xs for {0} in xs]",
+        "sorted(xs, key=lambda {0}: scaled({0}))",
+        "any(scaled({0}) > 1 for {0} in xs)",
+        "[passing(2)]",
+        "[passing(x) for x in xs]",
+    ]
+    for place, name, optimizing in itertools.product(
+        places, ["rate", "other"], [False, True]
+    ):
+        lines = [
+            "from sfnx import state_machine",
+            "rate = 5",
+            "def scaled(x):",
+            "    return x * rate",
+            f"def passing({name}):",
+            f"    return scaled({name}) + 1",
+            "@state_machine",
+            "def main(input):",
+            '    xs: list[int] = input["xs"]',
+            f"    return {place.format(name)}",
+        ]
+        source = "\n".join(lines)
+        if name == "rate":
+            with pytest.raises(CompileError, match="reads rate of the module"):
+                definitions(source, "app.py", False, optimizing)
+        else:
+            definition = definitions(source, "app.py", False, optimizing)["main"]
+            assert "rate" not in json.dumps(emitted(definition))
+
+
 def test_a_function_is_only_a_return_past_its_docstring():
     for before, line in itertools.product(["", "    'text'\n"], ["return x + 1"]):
         found = only_return(function(f"def f():\n{before}    {line}\n"))
