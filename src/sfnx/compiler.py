@@ -340,11 +340,9 @@ class Scope:
             self.partial,
             self.compose,
             module.typed,
+            lambda name: name in self.functions or name in module.functions,
+            self.returned_expression,
         )
-        self.translator.is_function = lambda name: (
-            name in self.functions or name in module.functions
-        )
-        self.translator.returned = self.returned_expression
         # Functions defined in the body, for parallel() to run.
         self.functions: dict[str, ast.FunctionDef] = {}
         # What this scope assigns, and what enclosing scopes do: Step Functions
@@ -1904,13 +1902,13 @@ class Scope:
         return tuple(self.tries)
 
     def compose(
-        self, node: ast.Call, function: str
+        self, translator: Translator, node: ast.Call, function: str
     ) -> tuple[dict[str, object], Type | None]:
         if function == "parallel":
             return self.parallel_state(node)
         if function == "inline_map":
-            return self.inline_map_state(node)
-        return self.distributed_map_state(node)
+            return self.inline_map_state(translator, node)
+        return self.distributed_map_state(translator, node)
 
     def resolve(self, node: ast.expr, call: str) -> tuple[ast.FunctionDef, bool]:
         """A function passed to parallel() or a map, and whether it is defined
@@ -2083,10 +2081,14 @@ class Scope:
         return found
 
     def count_option(
-        self, node: ast.expr, name: str, high: int | None = None
+        self,
+        translator: Translator,
+        node: ast.expr,
+        name: str,
+        high: int | None = None,
     ) -> object:
         """A whole-number field that may also be an expression."""
-        value = self.translator.expr(node)
+        value = translator.expr(node)
         if isinstance(value.template, (int, float)) and not isinstance(
             value.template, bool
         ):
@@ -2103,7 +2105,9 @@ class Scope:
             )
         return value
 
-    def inline_map_state(self, node: ast.Call) -> tuple[dict[str, object], Type | None]:
+    def inline_map_state(
+        self, translator: Translator, node: ast.Call
+    ) -> tuple[dict[str, object], Type | None]:
         """inline_map(f, items): f takes the item, and its index if it has a
         second parameter. The ItemSelector passes them by parameter name.
         They are read from $states.input, which a Task or a nested Parallel or
@@ -2124,7 +2128,7 @@ class Scope:
                 "needed: def charge(order, index):",
                 function,
             )
-        items = self.translator.expr(node.args[1])
+        items = translator.expr(node.args[1])
         if items.type is not None and ARRAY not in items.type.kinds:
             raise CompileError(
                 f"{ast.unparse(node.args[1])} is {article(items.type.describe())}; "
@@ -2164,7 +2168,7 @@ class Scope:
         state["ItemSelector"] = selector
         if "max_concurrency" in found:
             state["MaxConcurrency"] = self.count_option(
-                found["max_concurrency"], "max_concurrency"
+                translator, found["max_concurrency"], "max_concurrency"
             )
         state["ItemProcessor"] = {"ProcessorConfig": {"Mode": "INLINE"}, **processor}
         return state, of(ARRAY, items=joined(returned))
@@ -2223,7 +2227,7 @@ class Scope:
         return self.run_child(scope, function)
 
     def distributed_map_state(
-        self, node: ast.Call
+        self, translator: Translator, node: ast.Call
     ) -> tuple[dict[str, object], Type | None]:
         """distributed_map(f, items or source=, args=, batch=, ...): each item
         runs as a child execution, whose input is what the ItemSelector (or
@@ -2262,7 +2266,7 @@ class Scope:
             function, frozenset(a.arg for a in function.args.args)
         )
         parameters = [a.arg for a in function.args.args]
-        arguments = self.literal_dict(found.get("args"), "args", None, None)
+        arguments = self.literal_dict(translator, found.get("args"), "args", None, None)
         if not parameters or set(parameters[1:]) != set(arguments):
             raise CompileError(
                 "the function of distributed_map takes the item first and then "
@@ -2272,7 +2276,7 @@ class Scope:
             )
         state: dict[str, object] = {"Type": "Map"}
         if "label" in found:
-            text = label(self.translator.holds(found["label"]))
+            text = label(translator.holds(found["label"]))
             if text in self.labels:
                 raise CompileError(
                     f"another distributed_map is labeled {text}; give each its own "
@@ -2283,7 +2287,7 @@ class Scope:
             state["Label"] = text
         item_type: Type | None = None
         if len(node.args) == 2:
-            items = self.translator.expr(node.args[1])
+            items = translator.expr(node.args[1])
             if items.type is not None and not {ARRAY, OBJECT} & items.type.kinds:
                 raise CompileError(
                     f"{ast.unparse(node.args[1])} is {article(items.type.describe())}; "
@@ -2294,6 +2298,7 @@ class Scope:
             state["Items"] = items
         else:
             state["ItemReader"] = self.literal_dict(
+                translator,
                 found["source"],
                 "source",
                 {"Resource", "ReaderConfig", "Arguments"},
@@ -2303,6 +2308,7 @@ class Scope:
         bindings: dict[str, Expr] = {}
         if "batch" in found:
             batcher = self.literal_dict(
+                translator,
                 found["batch"],
                 "batch",
                 {"MaxItemsPerBatch", "MaxInputBytesPerBatch"},
@@ -2350,7 +2356,9 @@ class Scope:
             ("tolerated_failure_percentage", "ToleratedFailurePercentage", 100),
         ):
             if name in found:
-                state[field_name] = self.count_option(found[name], name, high)
+                state[field_name] = self.count_option(
+                    translator, found[name], name, high
+                )
         execution = found.get("execution_type")
         execution_type = "STANDARD"
         if execution is not None:
@@ -2363,8 +2371,11 @@ class Scope:
                 )
             execution_type = execution.value
         scope = self.child(function, False, bindings, set())
-        scope.translator.isolated = function.name
-        scope.translator.local = assigned_names(function.body)
+        scope.translator = replace(
+            scope.translator,
+            isolated=function.name,
+            local=assigned_names(function.body),
+        )
         processor, returned = self.run_child(scope, function)
         state["ItemProcessor"] = {
             "ProcessorConfig": {"Mode": "DISTRIBUTED", "ExecutionType": execution_type},
@@ -2372,6 +2383,7 @@ class Scope:
         }
         if "result" in found:
             state["ResultWriter"] = self.literal_dict(
+                translator,
                 found["result"],
                 "result",
                 {"Resource", "Arguments", "WriterConfig"},
@@ -2382,6 +2394,7 @@ class Scope:
 
     def literal_dict(
         self,
+        translator: Translator,
         node: ast.expr | None,
         name: str,
         allowed: set[str] | None,
@@ -2390,7 +2403,7 @@ class Scope:
         """A dict written out in the call, passed through as ASL."""
         if node is None:
             return {}
-        node = self.translator.holds(node)
+        node = translator.holds(node)
         if not isinstance(node, ast.Dict):
             raise CompileError(f"{name} is a dict written here: {name}={{...}}", node)
         result: dict[str, object] = {}
@@ -2399,7 +2412,7 @@ class Scope:
                 raise CompileError(f"the keys of {name} are strings", key or value)
             if allowed is not None and key.value not in allowed:
                 raise CompileError(f"{name} takes {', '.join(sorted(allowed))}", key)
-            result[key.value] = self.translator.expr(value)
+            result[key.value] = translator.expr(value)
         missing = (required or set()) - result.keys()
         if missing:
             raise CompileError(f"{name} needs {', '.join(sorted(missing))}", node)
@@ -2624,9 +2637,9 @@ class Scope:
         # A later rule is only tested when the earlier ones did not hold.
         failed: dict[str, Type] = {}
         for test, body in tests:
-            with self.translator.narrowed(failed):
-                condition = self.translator.condition(test)
-                when, unless = self.translator.narrowing(test)
+            narrowed = self.translator.narrowed(failed)
+            condition = narrowed.condition(test)
+            when, unless = narrowed.narrowing(test)
             rule: dict[str, object] = {"Condition": condition}
             rules.append(rule)
             bodies.append((body, {**failed, **when}, rule))

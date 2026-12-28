@@ -8,6 +8,8 @@ import itertools
 import operator
 import re
 from collections.abc import Callable
+from dataclasses import fields as fields_of
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -37,6 +39,7 @@ from sfnx.translate import (
     TIMEDELTA_UNITS,
     UNPICTURED,
     Bound,
+    Found,
     Span,
     Translator,
     as_fstring,
@@ -59,7 +62,6 @@ from sfnx.translate import (
     known_text,
     may_be_list,
     named,
-    narrowing_context,
     number_picture,
     offset,
     operation_arguments,
@@ -306,23 +308,6 @@ def test_a_narrowing_test_says_the_variable_and_its_types():
     others += ["isinstance(x['k'], str)", "x", "f(x, str)", "not x"]
     for code in others:
         assert translate.tested(parsed(code)) == (None, frozenset())
-
-
-def test_types_are_narrowed_inside_and_given_back_after():
-    kinds = [of(STRING), of(NUMBER), None]
-    for before, after, fails in itertools.product(kinds, kinds[:2], [False, True]):
-        bindings = {name: expression(f"${name}", type=before) for name in "xy"}
-        given = dict(bindings)
-        try:
-            with narrowing_context(bindings, {"x": after}):
-                assert bindings["x"].type == after
-                assert bindings["x"].code == "$x"
-                assert bindings["y"] is given["y"]
-                if fails:
-                    raise KeyError
-        except KeyError:
-            assert fails
-        assert bindings == given
 
 
 def fields(**held: Type | None) -> Type:
@@ -801,10 +786,129 @@ def test_a_task_is_named_after_what_it_acts_on(resource, key, values):
 def translator() -> Translator:
     """One that knows no variable, for what needs only the values it is given."""
 
-    def compose(call: ast.Call, kind: str) -> tuple[dict[str, object], None]:
+    def compose(
+        translator: Translator, call: ast.Call, kind: str
+    ) -> tuple[dict[str, object], None]:
         raise AssertionError(kind)
 
     return Translator({}, {}, {}, {}, set(), compose, {})
+
+
+def around() -> list[Translator]:
+    """Ones for places where x and y are bound, inside other parts or not."""
+    bindings = {name: expression(f"${name}", type=of(NUMBER)) for name in "xy"}
+    outer = replace(translator(), bindings=bindings)
+    item = {"y": of(STRING)}
+    block = [("v", literal(1))]
+    return [outer, outer.branch(), outer.within(item), outer.beside(block)]
+
+
+def but_for(one: Translator, other: Translator, *changed: str) -> bool:
+    """Whether two are the same but for the attributes changed."""
+    names = {field.name for field in fields_of(Translator)} - set(changed)
+    return all(getattr(one, n) is getattr(other, n) for n in names)
+
+
+def test_a_part_that_does_not_always_run_differs_in_that_alone():
+    for given in around():
+        made = given.branch()
+        assert made.conditional
+        assert but_for(made, given, "conditional")
+
+
+def test_a_comprehension_reads_its_variables_and_the_others_as_they_were():
+    kinds = [of(STRING), None]
+    for given, names, kind in itertools.product(
+        around(), [["x"], ["z"], ["x", "z"], ["count"]], kinds
+    ):
+        given = replace(given, spellings={"count": "count_val"})
+        before = dict(given.bindings)
+        made = given.within(dict.fromkeys(names, kind))
+        for name in names:
+            read = made.expr(ast.Name(name))
+            assert read.code == f"${given.spelling(name)}"
+            assert (read.type, read.defined, read.total) == (kind, True, True)
+            assert not read.variables
+            assert unused(given.spelling(name), made.hides([])) != given.spelling(name)
+        others = before.keys() - names
+        assert {n: made.bindings[n] for n in others} == {n: before[n] for n in others}
+        assert made.hides([]) >= given.hides([])
+        assert made.comprehending
+        assert given.bindings == before
+        assert but_for(made, given, "bindings", "inner", "comprehending")
+
+
+def test_narrowing_changes_the_types_proven_and_nothing_else():
+    for given, proven in itertools.product(
+        around(), [{}, {"x": of(STRING)}, {"x": of(STRING), "y": of(NULL)}]
+    ):
+        before = dict(given.bindings)
+        made = given.narrowed(proven)
+        for name, read in before.items():
+            kind = proven.get(name, read.type)
+            assert made.bindings[name] == replace(read, type=kind)
+        assert made.bindings.keys() == before.keys()
+        assert given.bindings == before
+        assert but_for(made, given, "bindings")
+
+
+def test_the_code_of_a_block_hides_none_of_its_names():
+    for given, names in itertools.product(around(), [[], ["v"], ["a", "b"]]):
+        made = given.beside([(name, literal(1)) for name in names])
+        assert made.hides([]) == given.hides([]) | set(names)
+        assert but_for(made, given, "inner")
+
+
+def test_conditions_narrow_the_ones_after_them_and_the_result():
+    kind = union(of(STRING), of(NULL))
+    known, null, both = {STRING}, {NULL}, {STRING, NULL}
+    ifs = {"x is not None": known, "x is None": null, "x == 'a'": both}
+    for codes in itertools.chain.from_iterable(
+        itertools.product(ifs, repeat=size) for size in range(3)
+    ):
+        given = replace(translator(), bindings={"x": expression("$x", type=kind)})
+        tests, inside = given.conditions([parsed(code) for code in codes])
+        assert len(tests) == len(codes)
+        assert all(test.boolean for test in tests)
+        left = set.intersection(both, *(ifs[code] for code in codes))
+        narrowed = inside.bindings["x"].type
+        if left:
+            assert narrowed is not None and narrowed.kinds == left
+        assert given.bindings["x"].type == kind
+
+
+def test_a_value_written_more_than_once_is_the_same_value_each_time():
+    pool = [
+        expression("$random()", type=of(NUMBER)),
+        expression("$v", frozenset({"v"}), type=of(NUMBER)),
+        expression("$x + 1", frozenset({"x"}), type=of(NUMBER)),
+    ]
+    for given, size, always in itertools.product(around(), range(3), [False, True]):
+        for values in itertools.permutations(pool, size):
+            reads = [value for value in pool if value not in values]
+            bindings, once = given.once([*values], reads, always=always)
+            bound = dict(bindings)
+            assert len(bound) == len(bindings)
+            assert not bound.keys() & given.hides(pool)
+            for value, read in zip(values, once, strict=True):
+                named = bound.get(read.code[1:])
+                assert (named or read) == value
+                assert (named is not None) == (always or value.volatile)
+                assert not read.volatile
+                assert read.type == value.type
+
+
+def test_a_statement_gives_the_task_it_holds_and_leaves_no_trace():
+    for given, code in itertools.product(
+        around()[:1], ["x", "[x, y]", "missing", "x + 'a'"]
+    ):
+        try:
+            _, call = given.statement_value(parsed(code))
+        except CompileError:
+            call = None
+        assert call is None
+        assert given.found == Found()
+        assert not given.accepts_task
 
 
 def test_a_slice_of_text_is_the_characters_python_reads():

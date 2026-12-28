@@ -1,11 +1,12 @@
 """Python expressions to JSONata, with the spelling chosen by the operand types."""
 
 import ast
+import dataclasses
 import datetime as dt
 import difflib
 import re
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 
 from sfnx.diagnostics import CompileError
@@ -153,8 +154,9 @@ class Bound:
 
 
 # Builds the state of a call whose functions compile to scopes of their own,
-# parallel() and the maps, giving its fields and the type of its result.
-Compose = Callable[[ast.Call, str], tuple[dict[str, object], Type | None]]
+# parallel() and the maps, giving its fields and the type of its result. The
+# Translator is the one that translates the arguments of the call.
+Compose = Callable[["Translator", ast.Call, str], tuple[dict[str, object], Type | None]]
 
 # Finds what a call of a function gives, given the variables bound where the call
 # is written: the value its body returns and the argument for each parameter.
@@ -491,64 +493,67 @@ VARIABLE = re.compile(r"\$([^\W\d]\w*)")
 SIMPLE_PATH = re.compile(r"\$[^\W\d]\w*(?:\.[^\W\d]\w*)*")
 
 
+@dataclass
+class Found:
+    """What a statement holds besides its value, found while it is translated:
+    the call that makes a state, and whether the task token is read."""
+
+    task: StateCall | None = None
+    token_read: bool = False
+
+
+@dataclass(frozen=True, eq=False)
 class Translator:
     """Translate expressions against the variables bound where they appear.
 
-    names maps imported names to what they import, so a call to sfnx.wait can be
-    told apart; partial holds variables assigned on some paths to here only.
+    A part of an expression that binds more variables, or that does not always
+    run, is translated by a Translator of its own, made from the one around it.
     """
 
-    def __init__(
-        self,
-        bindings: dict[str, Expr],
-        names: dict[str, str],
-        spellings: dict[str, str],
-        constants: dict[str, Constant],
-        partial: set[str],
-        compose: Compose,
-        typed: Mapping[str, Type],
-    ):
-        self.bindings = bindings
-        self.names = names
-        self.spellings = spellings
-        # The TypedDict classes of the module, which an annotation may name.
-        self.typed = typed
-        # What the module assigns outside the machine, less the names this
-        # scope assigns, which are its own as they are in Python.
-        self.constants = constants
-        self.partial = partial
-        # A statement that can become a Task lets one task() in; the call is
-        # kept here. Inside a branch of an expression it would not always run.
-        self.accepts_task = False
-        self.task: StateCall | None = None
-        self.compose = compose
-        # The function of a distributed_map being compiled, which reads nothing
-        # from outside its parameters.
-        self.isolated: str | None = None
-        self.local: set[str] = set()
-        self.conditional = 0
-        self.comprehending = 0
-        # The names JSONata binds inside the expression being translated, the
-        # parameters of comprehensions and the variables of blocks, innermost
-        # last. They are read as themselves, so nothing else may take them.
-        self.inner: list[str] = []
-        # Whether the arguments of a .waitForTaskToken task are being
-        # translated, and whether they read the task token.
-        self.token_readable = False
-        self.token_read = False
-        # Loop variables of loops that have ended.
-        self.expired: set[str] = set()
-        # Whether a name is a function defined for parallel() or a map.
-        self.is_function: Callable[[str], bool] = lambda name: False
-        # The parameters of the functions being called directly, each with the
-        # argument written for it, for the places that take what is written.
-        self.arguments: dict[str, ast.expr] = {}
-        # The value a function whose body only returns one returns, called
-        # inside an expression where the variables given are bound, and the
-        # argument written for each parameter.
-        self.returned: Returned = lambda call, bindings: (call, {})
-        # The functions whose value is being written in, innermost last.
-        self.inlining: list[str] = []
+    bindings: dict[str, Expr]
+    # What each imported name imports, so a call to sfnx.wait can be told apart.
+    names: dict[str, str]
+    spellings: dict[str, str]
+    # What the module assigns outside the machine, less the names this scope
+    # assigns, which are its own as they are in Python.
+    constants: dict[str, Constant]
+    # Variables assigned on some paths to here only.
+    partial: set[str]
+    compose: Compose
+    # The TypedDict classes of the module, which an annotation may name.
+    typed: Mapping[str, Type]
+    # Whether a name is a function defined for parallel() or a map.
+    is_function: Callable[[str], bool] = lambda name: False
+    # The value a function whose body only returns one returns, called inside an
+    # expression where the variables given are bound, and the argument written
+    # for each parameter.
+    returned: Returned = lambda call, bindings: (call, {})
+    # The parameters of the functions being called directly, each with the
+    # argument written for it, for the places that take what is written.
+    arguments: dict[str, ast.expr] = dataclasses.field(default_factory=dict)
+    # Loop variables of loops that have ended.
+    expired: set[str] = dataclasses.field(default_factory=set)
+    # The function of a distributed_map being compiled, which reads nothing
+    # from outside its parameters, and the names it assigns.
+    isolated: str | None = None
+    local: AbstractSet[str] = frozenset()
+    # Whether a task() can be here: the statement can become a Task, and this
+    # is no part of the arguments of one.
+    accepts_task: bool = False
+    # Whether this is a branch of an expression, which does not always run, and
+    # whether it is a part of a comprehension, which runs once per item.
+    conditional: bool = False
+    comprehending: bool = False
+    # Whether these are the arguments of a task that can read the task token.
+    token_readable: bool = False
+    # The names JSONata binds around here, the parameters of comprehensions and
+    # the variables of blocks. They are read as themselves, so nothing else may
+    # take them.
+    inner: tuple[str, ...] = ()
+    # The functions whose value is being written in, innermost last.
+    inlining: tuple[str, ...] = ()
+    # One for the whole statement.
+    found: Found = dataclasses.field(default_factory=Found)
 
     def spelling(self, name: str) -> str:
         return spelling(name, self.spellings)
@@ -561,15 +566,8 @@ class Translator:
         # The value is written outside the machine, where the variables of the
         # machine are not in scope, as they are not when Python runs the
         # module, and where the names it reads are those assigned above it.
-        bindings = self.bindings
-        self.bindings = {}
-        constants = self.constants
-        self.constants = found.scope
-        try:
-            value = self.expr(data(node.id, found.value, node))
-        finally:
-            self.constants = constants
-            self.bindings = bindings
+        module = replace(self, bindings={}, constants=found.scope)
+        value = module.expr(data(node.id, found.value, node))
         if found.declared is None:
             return value
         try:
@@ -592,24 +590,13 @@ class Translator:
     def statement_value(self, node: ast.expr) -> tuple[Expr, StateCall | None]:
         """The value of an assignment, a return or an expression statement,
         with the task() it calls, if any."""
-        self.accepts_task = True
-        try:
-            value = self.expr(node)
-            call = self.task
-        finally:
-            # A statement that fails to translate leaves no task() behind for
-            # the next attempt.
-            self.accepts_task = False
-            self.task = None
-        return value, call
+        found = Found()
+        value = replace(self, accepts_task=True, found=found).expr(node)
+        return value, found.task
 
-    @contextmanager
-    def branch(self) -> Generator[None]:
-        self.conditional += 1
-        try:
-            yield
-        finally:
-            self.conditional -= 1
+    def branch(self) -> "Translator":
+        """The one for a part that does not always run."""
+        return replace(self, conditional=True)
 
     def expr(self, node: ast.expr) -> Expr:
         if isinstance(node, ast.Constant):
@@ -689,10 +676,8 @@ class Translator:
         if isinstance(node, ast.IfExp):
             test = self.condition(node.test, cast=True)
             when, unless = self.narrowing(node.test)
-            with self.narrowed(when), self.branch():
-                then = self.expr(node.body)
-            with self.narrowed(unless), self.branch():
-                otherwise = self.expr(node.orelse)
+            then = self.narrowed(when).branch().expr(node.body)
+            otherwise = self.narrowed(unless).branch().expr(node.orelse)
             return conditional(
                 test,
                 then,
@@ -753,14 +738,12 @@ class Translator:
         source = self.iterated(generator.iter, whole=True, first=first)
         first = first or generator.iter
         item = source.type.items if source.type else None
-        with self.parameters({name: item}):
-            tests, narrowed = self.conditions(generator.ifs)
-            with self.narrowed(narrowed):
-                inner = (
-                    self.flattened(rest, elt, first)
-                    if len(rest) > 1
-                    else self.mapped(rest[0], elt, first)
-                )
+        tests, inside = self.within({name: item}).conditions(generator.ifs)
+        inner = (
+            inside.flattened(rest, elt, first)
+            if len(rest) > 1
+            else inside.mapped(rest[0], elt, first)
+        )
         self.check_hiding({name: generator.target}, [inner, *tests])
         spelled = self.spelling(name)
         result = source
@@ -818,10 +801,8 @@ class Translator:
         name = self.comprehended(generator)
         source = self.iterated(generator.iter, first=first)
         item = source.type.items if source.type else None
-        with self.parameters({name: item}):
-            tests, narrowed = self.conditions(generator.ifs)
-            with self.narrowed(narrowed):
-                element = self.expr(elt)
+        tests, inside = self.within({name: item}).conditions(generator.ifs)
+        element = inside.expr(elt)
         self.check_hiding({name: generator.target}, [element, *tests])
         result = source
         if tests:
@@ -868,43 +849,35 @@ class Translator:
             total=total,
         )
 
-    @contextmanager
-    def parameters(self, names: dict[str, Type | None]) -> Generator[None]:
-        """The variables of a comprehension while its conditions and results
-        are translated. Each is the parameter of the JSONata function, not a
-        Step Functions variable: a variable of the same name that another
+    def within(self, names: dict[str, Type | None]) -> "Translator":
+        """The one for the conditions and the results of a comprehension over
+        the variables of names. Each is the parameter of the JSONata function,
+        not a Step Functions variable: a variable of the same name that another
         binding reads would be hidden. Each holds an item, a key or a value
         of what is iterated, so reading it neither fails nor is undefined."""
-        saved = {name: self.bindings.get(name) for name in names}
-        for name, declared in names.items():
-            self.bindings[name] = expression(
-                "$" + self.spelling(name), type=declared, defined=True, total=True
-            )
-            self.inner.append(self.spelling(name))
-        self.comprehending += 1
-        try:
-            yield
-        finally:
-            self.comprehending -= 1
-            for name in names:
-                self.inner.pop()
-                outer = saved[name]
-                if outer is None:
-                    del self.bindings[name]
-                else:
-                    self.bindings[name] = outer
+        spelled = {name: self.spelling(name) for name in names}
+        parameters = {
+            name: expression("$" + spelled[name], type=kind, defined=True, total=True)
+            for name, kind in names.items()
+        }
+        return replace(
+            self,
+            bindings={**self.bindings, **parameters},
+            inner=(*self.inner, *spelled.values()),
+            comprehending=True,
+        )
 
-    def conditions(self, ifs: list[ast.expr]) -> tuple[list[Expr], dict[str, Type]]:
+    def conditions(self, ifs: list[ast.expr]) -> tuple[list[Expr], "Translator"]:
         """The if conditions of a comprehension, each narrowing the ones after
-        it and the result, as they do in an if statement."""
+        it and the result, as they do in an if statement, and the one for the
+        result."""
         tests = []
-        narrowed: dict[str, Type] = {}
+        here = self
         for test in ifs:
-            with self.narrowed(narrowed):
-                tests.append(self.condition(test))
-                when, _ = self.narrowing(test)
-            narrowed = {**narrowed, **when}
-        return tests, narrowed
+            tests.append(here.condition(test))
+            when, _ = here.narrowing(test)
+            here = here.narrowed(when)
+        return tests, here
 
     def check_hiding(self, names: dict[str, ast.expr], values: list[Expr]) -> None:
         """A comprehension variable that hides a variable the comprehension
@@ -943,11 +916,10 @@ class Translator:
         name = generator.target.id
         source = self.iterated(generator.iter)
         item = source.type.items if source.type else None
-        with self.parameters({name: item}):
-            tests, narrowed = self.conditions(generator.ifs)
-            with self.narrowed(narrowed):
-                key = self.expr(node.key)
-                value = self.expr(node.value)
+        entries = self.within({name: item})
+        tests, inside = entries.conditions(generator.ifs)
+        key = inside.expr(node.key)
+        value = inside.expr(node.value)
         self.check_hiding({name: generator.target}, [key, value, *tests])
         self.json_key(node.key, key)
         body = entry(key, value)
@@ -987,11 +959,10 @@ class Translator:
             f"items() is a dict method: {ITEMS_COMPREHENSION}",
         )
         values = source.type.values if source.type else None
-        with self.parameters({key_name.id: of(STRING), value_name.id: values}):
-            tests, narrowed = self.conditions(generator.ifs)
-            with self.narrowed(narrowed):
-                key = self.expr(node.key)
-                value = self.expr(node.value)
+        entries = self.within({key_name.id: of(STRING), value_name.id: values})
+        tests, inside = entries.conditions(generator.ifs)
+        key = inside.expr(node.key)
+        value = inside.expr(node.value)
         self.check_hiding(
             {key_name.id: key_name, value_name.id: value_name}, [key, value, *tests]
         )
@@ -1037,10 +1008,8 @@ class Translator:
             variable = generator.target.id
             source = self.iterated(generator.iter, f"{name}()", whole=True)
             item = source.type.items if source.type else None
-            with self.parameters({variable: item}):
-                tests, narrowed = self.conditions(generator.ifs)
-                with self.narrowed(narrowed):
-                    element = self.truth(argument.elt, self.expr(argument.elt))
+            tests, inside = self.within({variable: item}).conditions(generator.ifs)
+            element = inside.truth(argument.elt, inside.expr(argument.elt))
             self.check_hiding({variable: generator.target}, [element, *tests])
             spelled = self.spelling(variable)
         else:
@@ -1258,9 +1227,9 @@ class Translator:
         if value.type is not None and value.type.kind == ARRAY:
             return self.counted(value)
         if value.type is not None and value.type.kinds == {ARRAY, NULL}:
-            with self.once([value], always=self.bind(value)) as (bindings, (bound,)):
-                there = binary(bound, "!=", literal(None), COMPARE, of(BOOLEAN), True)
-                test = binary(there, "and", self.counted(bound), AND, of(BOOLEAN), True)
+            bindings, (bound,) = self.once([value], always=self.bind(value))
+            there = binary(bound, "!=", literal(None), COMPARE, of(BOOLEAN), True)
+            test = binary(there, "and", self.counted(bound), AND, of(BOOLEAN), True)
             return block(bindings, test)
         return call("boolean", [value], of(BOOLEAN), boolean=True)
 
@@ -1312,7 +1281,7 @@ class Translator:
         cast: the test of a conditional, which JSONata casts as $boolean
         does, so a value that is no list is written as it is."""
         if isinstance(node, ast.BoolOp):
-            return self.junction(node, self.operands(node, self.logical))
+            return self.junction(node, self.operands(node, Translator.logical))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return self.unary(node)
         value = self.expr(node)
@@ -1513,13 +1482,11 @@ class Translator:
         assert symbol == "%"
         # Python's % takes the sign of the divisor; JSONata's takes the dividend's.
         # Both sides are written twice.
-        with self.once([left, right]) as (bindings, (left, right)):
-            quotient = call(
-                "floor", [binary(left, "/", right, MULTIPLY, number)], number
-            )
-            product = binary(right, "*", quotient, MULTIPLY, number)
-            remainder = binary(left, "-", product, ADD, number)
-            return block(bindings, remainder)
+        bindings, (left, right) = self.once([left, right])
+        quotient = call("floor", [binary(left, "/", right, MULTIPLY, number)], number)
+        product = binary(right, "*", quotient, MULTIPLY, number)
+        remainder = binary(left, "-", product, ADD, number)
+        return block(bindings, remainder)
 
     def add(self, node: ast.BinOp) -> Expr:
         left, right = self.expr(node.left), self.expr(node.right)
@@ -1555,29 +1522,29 @@ class Translator:
         )
 
     def operands(
-        self, node: ast.BoolOp, translate: Callable[[ast.expr], Expr]
+        self, node: ast.BoolOp, translate: Callable[["Translator", ast.expr], Expr]
     ) -> list[Expr]:
         """The operands of and / or, each narrowed by the ones before it: the
         right side of `x is not None and x > 0` only runs when x is not None."""
         values = []
-        narrowed: dict[str, Type] = {}
-        for position, operand in enumerate(node.values):
-            with self.narrowed(narrowed):
-                if position:
-                    with self.branch():
-                        values.append(translate(operand))
-                else:
-                    values.append(translate(operand))
-                when, unless = self.narrowing(operand)
-            narrowed = {
-                **narrowed,
-                **(when if isinstance(node.op, ast.And) else unless),
-            }
+        here = self
+        for operand in node.values:
+            values.append(translate(here, operand))
+            when, unless = here.narrowing(operand)
+            proven = when if isinstance(node.op, ast.And) else unless
+            here = here.narrowed(proven).branch()
         return values
 
-    def narrowed(self, types: dict[str, Type]) -> AbstractContextManager[None]:
-        """Translate with variables retyped as a test proved them."""
-        return narrowing_context(self.bindings, types)
+    def narrowed(self, types: dict[str, Type]) -> "Translator":
+        """The one for a part where a test proved the variables of these
+        types."""
+        if not types:
+            return self
+        retyped = {
+            name: replace(self.bindings[name], type=proven)
+            for name, proven in types.items()
+        }
+        return replace(self, bindings={**self.bindings, **retyped})
 
     def narrowing(self, node: ast.expr) -> tuple[dict[str, Type], dict[str, Type]]:
         """The types a test proves for variables when it holds and when it
@@ -1588,8 +1555,7 @@ class Translator:
         if isinstance(node, ast.BoolOp):
             proven: dict[str, Type] = {}
             for operand in node.values:
-                with self.narrowed(proven):
-                    when, unless = self.narrowing(operand)
+                when, unless = self.narrowed(proven).narrowing(operand)
                 proven = {
                     **proven,
                     **(when if isinstance(node.op, ast.And) else unless),
@@ -1606,7 +1572,7 @@ class Translator:
         return when, unless
 
     def boolean(self, node: ast.BoolOp) -> Expr:
-        values = self.operands(node, self.expr)
+        values = self.operands(node, Translator.expr)
         if all(v.boolean for v in values):
             return self.junction(node, values)
         # As a value, `a or b` is a when a is truthy and b otherwise, which
@@ -1628,15 +1594,12 @@ class Translator:
             # its own test, written twice where it is a path, as a
             # hand-writer writes `a ? a : b`, and bound first where longer.
             longer = SIMPLE_PATH.fullmatch(value.code) is None
-            with self.once([value], [result], always=longer) as (
-                bindings,
-                (value,),
-            ):
-                test = self.cast(operand, value)
-                if isinstance(node.op, ast.Or):
-                    chosen = conditional(test, value, result, kind)
-                else:
-                    chosen = conditional(test, result, value, kind)
+            bindings, (value,) = self.once([value], [result], always=longer)
+            test = self.beside(bindings).cast(operand, value)
+            if isinstance(node.op, ast.Or):
+                chosen = conditional(test, value, result, kind)
+            else:
+                chosen = conditional(test, result, value, kind)
             result = block(bindings, chosen)
         return result
 
@@ -1657,18 +1620,17 @@ class Translator:
 
     def compare(self, node: ast.Compare) -> Expr:
         compared = self.datetimes_compared(node)
-        left = compared(node.left)
-        rights = []
-        for position, right_node in enumerate(node.comparators):
-            if position:
-                # a < b < c evaluates c only when a < b holds.
-                with self.branch():
-                    rights.append(compared(right_node))
-            else:
-                rights.append(compared(right_node))
+        left = compared(self, node.left)
+        # a < b < c evaluates c only when a < b holds.
+        rights = [
+            compared(self.branch() if position else self, right_node)
+            for position, right_node in enumerate(node.comparators)
+        ]
         return self.chain(node, 0, left, rights)
 
-    def datetimes_compared(self, node: ast.Compare) -> Callable[[ast.expr], Expr]:
+    def datetimes_compared(
+        self, node: ast.Compare
+    ) -> Callable[["Translator", ast.expr], Expr]:
         """How the operands of a comparison are translated: as they are, or,
         where they are datetimes, as the milliseconds since the epoch, which
         order the moments as Python orders them. A datetime is not a JSON value
@@ -1676,7 +1638,7 @@ class Translator:
         operands = [node.left, *node.comparators]
         moments = [self.datetime_moment(operand) is not None for operand in operands]
         if not any(moments):
-            return self.expr
+            return Translator.expr
         if not all(isinstance(op, tuple(COMPARISONS)) for op in node.ops):
             raise CompileError(
                 "datetimes are compared with ==, !=, <, <=, > and >=", node
@@ -1689,8 +1651,8 @@ class Translator:
                 other,
             )
 
-        def millis(operand: ast.expr) -> Expr:
-            moment = self.datetime_millis(operand)
+        def millis(here: Translator, operand: ast.expr) -> Expr:
+            moment = here.datetime_millis(operand)
             assert moment is not None
             return moment
 
@@ -1709,10 +1671,10 @@ class Translator:
             left_node = node.left if position == 0 else node.comparators[position - 1]
             right_node, right = node.comparators[position], rights[position]
             if right.volatile and position < len(node.ops) - 1:
-                with self.once([right], [left, *rights]) as (bindings, (right,)):
-                    replaced = [*rights]
-                    replaced[position] = right
-                    rest = self.chain(node, position, left, replaced)
+                bindings, (right,) = self.once([right], [left, *rights])
+                replaced = [*rights]
+                replaced[position] = right
+                rest = self.beside(bindings).chain(node, position, left, replaced)
                 tests.append(block(bindings, rest))
                 break
             tests.append(
@@ -1867,8 +1829,8 @@ class Translator:
         # the filter, so it is bound before it, and a list that is more than
         # a variable before the position, as Python evaluates the list first.
         first = [value] if self.bind(value) else []
-        with self.once([*first, position], always=True) as (bindings, bound):
-            return block(bindings, index(bound[0] if first else value, bound[-1]))
+        bindings, bound = self.once([*first, position], always=True)
+        return block(bindings, index(bound[0] if first else value, bound[-1]))
 
     def slice(self, node: ast.expr, value: Expr, key: ast.Slice) -> Expr:
         """xs[a:b] and s[a:b]. A bound written with a minus sign counts back
@@ -1989,16 +1951,19 @@ class Translator:
         One that is already a variable has one."""
         return VARIABLE.fullmatch(value.code) is None
 
-    @contextmanager
+    def beside(self, bindings: list[tuple[str, Expr]]) -> "Translator":
+        """The one for the code of a block, after its bindings."""
+        return replace(self, inner=(*self.inner, *(name for name, _ in bindings)))
+
     def once(
         self, values: list[Expr], reads: Sequence[Expr] = (), *, always: bool = False
-    ) -> Generator[tuple[list[tuple[str, Expr]], list[Expr]]]:
+    ) -> tuple[list[tuple[str, Expr]], list[Expr]]:
         """values that the code being built writes more than once. One that
         may change when it is evaluated again, as $random() does, is bound to
         a variable at the start of a block, which block() then puts around the
         code: `($v := $random(); $v - 3 * $floor($v / 3))`. always binds every
         value, for code that reads one several times and would be long or hard
-        to follow written out. Yields the bindings and the values, with the
+        to follow written out. Gives the bindings and the values, with the
         variable in the place of each value bound. The variable hides nothing
         the block reads: the values, reads, and what the comprehensions and
         blocks around it bind."""
@@ -2024,11 +1989,7 @@ class Translator:
                     total=True,
                 )
             )
-        self.inner.extend(name for name, _ in bindings)
-        try:
-            yield bindings, arguments
-        finally:
-            del self.inner[len(self.inner) - len(bindings) :]
+        return bindings, arguments
 
     def container(self, node: ast.expr, value: Expr, kind: str, rule: str) -> None:
         if value.type is not None and kind not in value.type.kinds:
@@ -2665,20 +2626,14 @@ class Translator:
         first = unused("a", taken)
         second = unused("b", taken | {first})
         keys = []
-        saved = self.bindings.get(parameter)
-        try:
-            for variable in (first, second):
-                self.bindings[parameter] = expression("$" + variable, type=items)
-                self.inner.append(variable)
-                try:
-                    keys.append(self.expr(key.body))
-                finally:
-                    self.inner.pop()
-        finally:
-            if saved is None:
-                self.bindings.pop(parameter, None)
-            else:
-                self.bindings[parameter] = saved
+        for variable in (first, second):
+            item = expression("$" + variable, type=items)
+            compared = replace(
+                self,
+                bindings={**self.bindings, parameter: item},
+                inner=(*self.inner, variable),
+            )
+            keys.append(compared.expr(key.body))
         declared = keys[0].type
         if declared is not None and declared.kind not in {NUMBER, STRING}:
             raise CompileError(
@@ -2826,21 +2781,20 @@ class Translator:
         if not any(argument.volatile for argument in passed.values()):
             return value
         # The variables of the block hide nothing the body reads.
-        with self.once(list(passed.values()), [value]) as (bindings, bound):
-            once = dict(zip(passed, bound, strict=True))
-            return block(bindings, self.returned_value(name, once, returned))
+        bindings, bound = self.once(list(passed.values()), [value])
+        once = dict(zip(passed, bound, strict=True))
+        inside = self.beside(bindings)
+        return block(bindings, inside.returned_value(name, once, returned))
 
     def returned_value(
         self, name: str, passed: dict[str, Expr], returned: ast.expr
     ) -> Expr:
-        bindings = self.bindings
-        self.bindings = {**bindings, **passed}
-        self.inlining.append(name)
-        try:
-            return self.expr(returned)
-        finally:
-            self.inlining.pop()
-            self.bindings = bindings
+        body = replace(
+            self,
+            bindings={**self.bindings, **passed},
+            inlining=(*self.inlining, name),
+        )
+        return body.expr(returned)
 
     def json_loads(self, node: ast.Call) -> Expr:
         if node.keywords or len(node.args) != 1:
@@ -2906,10 +2860,10 @@ class Translator:
             # as one empty part, where Python gives no parts at all.
             strings = of(ARRAY, items=text)
             compacted = call("trim", [receiver], text)
-            with self.once([compacted]) as (bindings, (trimmed,)):
-                blank = binary(trimmed, "=", literal(""), COMPARE, of(BOOLEAN), True)
-                parts = call("split", [trimmed, literal(" ")], strings)
-                return block(bindings, conditional(blank, array([]), parts, strings))
+            bindings, (trimmed,) = self.once([compacted])
+            blank = binary(trimmed, "=", literal(""), COMPARE, of(BOOLEAN), True)
+            parts = call("split", [trimmed, literal(" ")], strings)
+            return block(bindings, conditional(blank, array([]), parts, strings))
         if name == "split" and len(arguments) == 1:
             separator = self.operand(
                 arguments[0], STRING, f"{name}() splits at a string"
@@ -3025,11 +2979,9 @@ class Translator:
         # The value is written twice: tested, then read; one longer than a
         # path is bound first.
         bind = SIMPLE_PATH.fullmatch(value.code) is None
-        with self.once([value], [default], always=bind) as (bindings, (value,)):
-            present = call("exists", [value], of(BOOLEAN), boolean=True)
-            chosen = conditional(
-                present, value, default, union(value.type, default.type)
-            )
+        bindings, (value,) = self.once([value], [default], always=bind)
+        present = call("exists", [value], of(BOOLEAN), boolean=True)
+        chosen = conditional(present, value, default, union(value.type, default.type))
         # Where the key is missing, the default: never undefined unless it is.
         return replace(block(bindings, chosen), defined=default.defined)
 
@@ -3345,13 +3297,9 @@ class Translator:
         keywords: list[ast.keyword],
     ) -> Expr:
         # Nothing inside the call makes a Task of its own.
-        self.accepts_task = False
-        try:
-            arguments, options = self.task_arguments(
-                node, called, arguments_node, keywords
-            )
-        finally:
-            self.accepts_task = True
+        arguments, options = replace(self, accepts_task=False).task_arguments(
+            node, called, arguments_node, keywords
+        )
         state: dict[str, object] = {"Type": "Task", "Resource": resource}
         if arguments is not None:
             state["Arguments"] = arguments
@@ -3368,7 +3316,7 @@ class Translator:
         target = called_target(resource, state.get("Arguments"))
         if target is not None:
             name = f"{name} {target}"
-        self.task = StateCall(node, name, state, retry_option(node))
+        self.found.task = StateCall(node, name, state, retry_option(node))
         # A successful call has a JSON result, including null. Reading that
         # result itself cannot fail; reading a field of it still may.
         return expression(
@@ -3395,7 +3343,7 @@ class Translator:
                 "call it inside an if statement",
                 node,
             )
-        if self.task is not None:
+        if self.found.task is not None:
             raise CompileError(
                 "one task() or parallel() per line; assign each result to its "
                 "own variable",
@@ -3407,13 +3355,9 @@ class Translator:
         of their own. The value is its result."""
         self.admit(node, function, COMPOSED[function])
         # Nothing in its arguments makes a state of its own.
-        self.accepts_task = False
-        try:
-            state, result = self.compose(node, function)
-        finally:
-            self.accepts_task = True
+        state, result = self.compose(replace(self, accepts_task=False), node, function)
         name = "parallel" if function == "parallel" else "map"
-        self.task = StateCall(node, name, state, retry_option(node))
+        self.found.task = StateCall(node, name, state, retry_option(node))
         return expression("$states.result", type=result, defined=True, total=True)
 
     def task_arguments(
@@ -3424,14 +3368,12 @@ class Translator:
         keywords: list[ast.keyword],
     ) -> tuple[Expr | None, dict[str, Expr]]:
         arguments = None
+        found = Found()
         callback = called.pattern == ".waitForTaskToken"
         if arguments_node is not None:
-            self.token_readable = called.pattern in TOKENED
-            self.token_read = False
-            try:
-                arguments = self.expr(arguments_node)
-            finally:
-                self.token_readable = False
+            readable = called.pattern in TOKENED
+            inside = replace(self, token_readable=readable, found=found)
+            arguments = inside.expr(arguments_node)
             check_arguments(arguments_node, called)
         elif called.required:
             raise CompileError(
@@ -3439,7 +3381,7 @@ class Translator:
                 "pass them as task(resource, {...})",
                 node,
             )
-        if callback and not self.token_read:
+        if callback and not found.token_read:
             raise CompileError(
                 "a .waitForTaskToken task waits for its token to come back; pass "
                 'context["Task"]["Token"] in the arguments',
@@ -3504,21 +3446,21 @@ class Translator:
                     ".waitForTaskToken, .sync or .sync:2 task",
                     key,
                 )
-            self.token_read = True
+            self.found.token_read = True
 
     def truncate(self, number: Expr) -> Expr:
         """int(x): towards zero, as Python truncates. $floor alone takes -1.5
         to -2 and $ceil 1.5 to 2, so the sign chooses between them, and the
         number is bound to a name because the test reads it three times."""
         numeric = of(NUMBER)
-        with self.once([number], always=self.bind(number)) as (bindings, (value,)):
-            negative = binary(value, "<", literal(0), COMPARE, of(BOOLEAN), True)
-            towards_zero = conditional(
-                negative,
-                call("ceil", [value], numeric),
-                call("floor", [value], numeric),
-                numeric,
-            )
+        bindings, (value,) = self.once([number], always=self.bind(number))
+        negative = binary(value, "<", literal(0), COMPARE, of(BOOLEAN), True)
+        towards_zero = conditional(
+            negative,
+            call("ceil", [value], numeric),
+            call("floor", [value], numeric),
+            numeric,
+        )
         return block(bindings, towards_zero)
 
     def length(self, node: ast.expr, value: Expr) -> Expr:
@@ -3718,19 +3660,6 @@ def tested(node: ast.expr) -> tuple[str | None, frozenset[str]]:
     ):
         return node.left.id, frozenset({NULL})
     return None, frozenset()
-
-
-@contextmanager
-def narrowing_context(
-    bindings: dict[str, Expr], types: dict[str, Type]
-) -> Generator[None]:
-    saved = {name: bindings[name] for name in types}
-    for name, declared in types.items():
-        bindings[name] = replace(bindings[name], type=declared)
-    try:
-        yield
-    finally:
-        bindings.update(saved)
 
 
 def check_arguments(node: ast.expr, called: Integration) -> None:
