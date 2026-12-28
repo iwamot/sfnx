@@ -348,6 +348,17 @@ def test_a_digest_is_that_of_the_text_in_utf_8():
     assert "Argument 1 of" in rejects(testing.digest)
 
 
+def test_a_sort_moves_an_item_only_where_its_function_says_so():
+    for size in range(5):
+        for keys in itertools.product([0, 1, 2], repeat=size):
+            items = [{"k": key, "at": at} for at, key in enumerate(keys)]
+            for sign, reverse in [(">", False), ("<", True)]:
+                code = f"[$sort($v, function($a, $b) {{ $a.k {sign} $b.k }})]"
+                found = testing.evaluate(code, {"v": items}, {})
+                expected = sorted(items, key=lambda i: i["k"], reverse=reverse)
+                assert found == expected
+
+
 def test_batches_are_the_items_in_order_all_full_but_the_last():
     for length, size in itertools.product(range(7), [1, 1.9, 2, 2.6, 3, 5, 9]):
         items = [{"n": n} for n in range(length)]

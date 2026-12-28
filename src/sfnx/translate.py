@@ -1275,7 +1275,9 @@ class Translator:
         # Python fills a string on the right and a number on the left.
         right = found["align"] == ">" or (found["align"] is None and number)
         width = literal(-size if right else size)
-        fill = [literal(found["fill"])] if found["fill"] else []
+        # The 0 is the fill where a side is written and no other fill is.
+        fills = found["fill"] or found["zero"]
+        fill = [literal(fills)] if fills else []
         return call("pad", [written, width, *fill], of(STRING))
 
     def spec_value(
@@ -1418,23 +1420,25 @@ class Translator:
         """A dict literal. With ** it is $merge of the unpacked dicts and the
         runs of keys between them, where a later key wins."""
         parts: list[Expr] = []
-        entries: list[tuple[str, Expr]] = []
+        # A key written again keeps its place and takes the later value, as in
+        # Python; JSONata fails for an object with a key twice.
+        entries: dict[str, Expr] = {}
         for key, value in zip(node.keys, node.values, strict=True):
             if key is None:
                 if entries:
-                    parts.append(obj(entries))
-                    entries = []
+                    parts.append(obj([*entries.items()]))
+                    entries = {}
                 parts.append(self.unpacked(value))
                 continue
             if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
                 raise CompileError(
                     "JSON object keys are strings; write the key in quotes", key
                 )
-            entries.append((key.value, self.expr(value)))
+            entries[key.value] = self.expr(value)
         if not parts:
-            return obj(entries)
+            return obj([*entries.items()])
         if entries:
-            parts.append(obj(entries))
+            parts.append(obj([*entries.items()]))
         elif len(parts) == 1:
             # A JSON value is a copy already.
             return replace(parts[0], type=parts[0].type or of(OBJECT))
@@ -2665,7 +2669,8 @@ class Translator:
     def extreme(self, node: ast.Call, name: str) -> Expr:
         """max(xs, key=lambda item: ...), max(a, b, key=...) and min(...).
         $max and $min take numbers only and no comparison of their own, so the
-        items are ordered by the key and the one at the end of it taken."""
+        items are ordered by the key, from the end asked for, and the first
+        taken, which is the first of those with the same key, as in Python."""
         if not node.args:
             raise CompileError(f"{name}() is written {NUMBER_FUNCTIONS[name]}", node)
         if len(node.keywords) != 1 or node.keywords[0].arg != "key":
@@ -2676,9 +2681,11 @@ class Translator:
             listed = self.listed(node.args[0], name)
         else:
             listed = array([self.expr(argument) for argument in node.args])
-        comparator = self.comparator(listed, node.keywords[0].value, name, False)
+        comparator = self.comparator(
+            listed, node.keywords[0].value, name, descending=name == "max"
+        )
         ordered = call("sort", [listed, comparator], listed.type)
-        return index(ordered, literal(-1 if name == "max" else 0))
+        return index(ordered, literal(0))
 
     def comparator(
         self, source: Expr, key: ast.expr, name: str, descending: bool
