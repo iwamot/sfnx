@@ -30,14 +30,14 @@ CACHES = [
 
 
 def translator() -> Translator:
-    """One of a statement that can become a Task, with no variable to read."""
+    """One with no variable to read."""
 
     def compose(
         translator: Translator, call: ast.Call, kind: str
     ) -> tuple[dict[str, object], None]:
         raise AssertionError(kind)
 
-    return Translator({}, {}, {}, {}, set(), compose, {}, accepts_task=True)
+    return Translator({}, {}, {}, {}, set(), compose, {})
 
 
 def the_failure_comes_out_as_it_is(result: Result) -> None:
@@ -65,10 +65,9 @@ def test_a_resource_is_what_its_arn_calls_or_the_failure():
     )
 
 
-def test_an_operation_leaves_its_task_for_the_statement_only_when_it_is_known():
+def test_an_operation_gives_its_task_only_when_it_is_known():
     code = 'aws.sdk.dynamodb.get_item(TableName="t", Key={"id": {"S": "a"}}, timeout=3)'
     call = ast.parse(code, mode="eval").body
-    given = translator()
     state = {
         "Type": "Task",
         "Resource": ARN,
@@ -76,22 +75,18 @@ def test_an_operation_leaves_its_task_for_the_statement_only_when_it_is_known():
         "TimeoutSeconds": 3,
     }
 
-    def the_whole_task_is_left_or_none_of_it(result: Result) -> None:
-        if result.failures():
-            assert given.found.task is None
-        else:
-            assert result.return_value.code == "$states.result"
-            assert given.found.task is not None
-            assert given.found.task.node is call
-            assert emitted(given.found.task.state) == state
+    def it_is_the_whole_task(result: Result) -> None:
+        if not result.failures():
+            assert result.return_value.node is call
+            assert emitted(result.return_value.state) == state
 
     check(
         run(
-            given.operation_call,
+            translator().operation_call,
             args=[call, "sfnx.aws.sdk.dynamodb.get_item"],
             patches=DATA,
-            reset=[given.found, *CACHES],
+            reset=CACHES,
         ),
-        the_whole_task_is_left_or_none_of_it,
+        it_is_the_whole_task,
         the_failure_comes_out_as_it_is,
     )

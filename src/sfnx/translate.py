@@ -5,9 +5,10 @@ import dataclasses
 import datetime as dt
 import difflib
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
+from enum import IntEnum
 
 from sfnx.diagnostics import CompileError
 from sfnx.expressions import (
@@ -66,7 +67,7 @@ from sfnx.jsontypes import (
     union,
 )
 from sfnx.module import Constant, data, holds, qualified
-from sfnx.syntax import reads_context, unsupported_reference
+from sfnx.syntax import reads_context, states_read, unsupported_reference
 
 COMPARISONS: dict[type[ast.cmpop], str] = {
     ast.Eq: "=",
@@ -136,12 +137,30 @@ class StateCall:
     """A call that makes a state, such as task() or parallel(), found in a
     statement for the statement to add. name is the state name for a call on a
     line of its own; state holds its fields up to Retry, which resolves its
-    error classes against the module."""
+    error classes against the module; type is that of its result."""
 
     node: ast.Call
     name: str
     state: dict[str, object]
     retry: ast.expr | None
+    type: Type | None
+
+    @property
+    def value(self) -> Expr:
+        """The call as the statement reads it. A successful call has a JSON
+        result, including null. Reading that result itself cannot fail; reading
+        a field of it still may."""
+        return expression("$states.result", type=self.type, defined=True, total=True)
+
+
+class Runs(IntEnum):
+    """How often a statement evaluates a part of its expression, by how much
+    keeps a call there from making a state."""
+
+    ONCE = 0
+    AGAIN = 1
+    PERHAPS = 2
+    PER_ITEM = 3
 
 
 @dataclass(frozen=True)
@@ -164,6 +183,7 @@ Returned = Callable[
     [ast.Call, Mapping[str, Expr]], tuple[ast.expr, dict[str, ast.expr]]
 ]
 
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 COMPOSED = {"parallel": "Parallel", "inline_map": "Map", "distributed_map": "Map"}
 
 # Every function of JSONata 2.0.6 and those Step Functions adds, which a value
@@ -493,21 +513,12 @@ VARIABLE = re.compile(r"\$([^\W\d]\w*)")
 SIMPLE_PATH = re.compile(r"\$[^\W\d]\w*(?:\.[^\W\d]\w*)*")
 
 
-@dataclass
-class Found:
-    """What a statement holds besides its value, found while it is translated:
-    the call that makes a state, and whether the task token is read."""
-
-    task: StateCall | None = None
-    token_read: bool = False
-
-
 @dataclass(frozen=True, eq=False)
 class Translator:
     """Translate expressions against the variables bound where they appear.
 
-    A part of an expression that binds more variables, or that does not always
-    run, is translated by a Translator of its own, made from the one around it.
+    A part of an expression that binds more variables is translated by a
+    Translator of its own, made from the one around it.
     """
 
     bindings: dict[str, Expr]
@@ -537,13 +548,9 @@ class Translator:
     # from outside its parameters, and the names it assigns.
     isolated: str | None = None
     local: AbstractSet[str] = frozenset()
-    # Whether a task() can be here: the statement can become a Task, and this
-    # is no part of the arguments of one.
-    accepts_task: bool = False
-    # Whether this is a branch of an expression, which does not always run, and
-    # whether it is a part of a comprehension, which runs once per item.
-    conditional: bool = False
-    comprehending: bool = False
+    # The call of the statement that makes a state, which reads as its result.
+    # No other call can make one.
+    task: StateCall | None = None
     # Whether these are the arguments of a task that can read the task token.
     token_readable: bool = False
     # The names JSONata binds around here, the parameters of comprehensions and
@@ -556,8 +563,6 @@ class Translator:
     # machine binds it to, if anything, which is what a function called here
     # reads under that name.
     hidden: Mapping[str, Expr | None] = dataclasses.field(default_factory=dict)
-    # One for the whole statement.
-    found: Found = dataclasses.field(default_factory=Found)
 
     def spelling(self, name: str) -> str:
         return spelling(name, self.spellings)
@@ -594,9 +599,89 @@ class Translator:
     def statement_value(self, node: ast.expr) -> tuple[Expr, StateCall | None]:
         """The value of an assignment, a return or an expression statement,
         with the task() it calls, if any."""
-        found = Found()
-        value = replace(self, accepts_task=True, found=found).expr(node)
-        return value, found.task
+        places = list(self.state_calls(node))
+        for position, place in enumerate(places):
+            place.check(alone=position == 0)
+        if not places:
+            return self.expr(node), None
+        call = places[0].translator.state_call(places[0].node)
+        return replace(self, task=call).expr(node), call
+
+    def state_calls(
+        self, node: ast.AST, runs: Runs = Runs.ONCE
+    ) -> "Iterator[StatePlace]":
+        """The calls in an expression that make a state, in the functions
+        written into it too, in order. runs is how often the expression runs.
+        What the arguments of such a call hold is left to its translation."""
+        if isinstance(node, ast.Call):
+            if state_kind(qualified(node.func, self.names) or "") is not None:
+                yield StatePlace(self, node, runs)
+                return
+            if (
+                isinstance(node.func, ast.Name)
+                and self.is_function(node.func.id)
+                and node.func.id not in self.inlining
+            ):
+                yield from self.called_state_calls(node, node.func.id, runs)
+                return
+        if isinstance(node, ast.Name):
+            if node.id in self.arguments and node.id not in self.bindings:
+                yield from self.state_calls(self.arguments[node.id], runs)
+            return
+        first: Sequence[ast.AST] = []
+        rest: Sequence[ast.AST] = []
+        inside, more = self, runs
+        if isinstance(node, ast.IfExp):
+            first, rest = [node.test], [node.body, node.orelse]
+            more = max(runs, Runs.PERHAPS)
+        elif isinstance(node, ast.BoolOp):
+            first, rest = [node.values[0]], [*node.values[1:]]
+            more = max(runs, Runs.PERHAPS)
+        elif isinstance(node, ast.Compare):
+            # a < b < c evaluates c only when a < b holds.
+            first = [node.left, node.comparators[0]]
+            rest = [*node.comparators[1:]]
+            more = max(runs, Runs.PERHAPS)
+        elif isinstance(node, COMPREHENSIONS):
+            generator = node.generators[0]
+            first = [generator.iter]
+            rest = [part for part in ast.iter_child_nodes(node) if part != generator]
+            rest = [*generator.ifs, *rest]
+            targets = [n for g in node.generators for n in ast.walk(g.target)]
+            names = {n.id for n in targets if isinstance(n, ast.Name)}
+            inside = self.binding(dict.fromkeys(names, literal(None)))
+            more = Runs.PER_ITEM
+        elif isinstance(node, ast.Lambda):
+            # The key of sorted(), written for each of the two items compared.
+            rest = [node.body]
+            names = {n.arg for n in ast.walk(node.args) if isinstance(n, ast.arg)}
+            inside = self.binding(dict.fromkeys(names, literal(None)))
+            more = max(runs, Runs.AGAIN)
+        else:
+            first = [*ast.iter_child_nodes(node)]
+        for part in first:
+            yield from self.state_calls(part, runs)
+        for part in rest:
+            yield from inside.state_calls(part, more)
+
+    def called_state_calls(
+        self, node: ast.Call, name: str, runs: Runs
+    ) -> "Iterator[StatePlace]":
+        """The calls that make a state in the arguments of a function called in
+        an expression, and in the value it returns."""
+        returned, written = self.returned(node, self.bindings)
+        given = [p for value in written.values() for p in self.state_calls(value, runs)]
+        yield from given
+        unread = self.calling(name, dict.fromkeys(written, literal(None)))
+        places = list(unread.state_calls(returned, runs))
+        if places and not given and places[0].runs is Runs.ONCE:
+            passed = {name: self.expr(value) for name, value in written.items()}
+            if any(argument.volatile for argument in passed.values()):
+                # The value is written in a block that binds the argument, which
+                # the state cannot read.
+                runs = Runs.AGAIN
+            places = self.calling(name, passed).state_calls(returned, runs)
+        yield from places
 
     def binding(self, names: Mapping[str, Expr]) -> "Translator":
         """The one for a part that binds names of its own."""
@@ -606,10 +691,6 @@ class Translator:
             bindings={**self.bindings, **names},
             hidden={**machine, **self.hidden},
         )
-
-    def branch(self) -> "Translator":
-        """The one for a part that does not always run."""
-        return replace(self, conditional=True)
 
     def expr(self, node: ast.expr) -> Expr:
         if isinstance(node, ast.Constant):
@@ -689,8 +770,8 @@ class Translator:
         if isinstance(node, ast.IfExp):
             test = self.condition(node.test, cast=True)
             when, unless = self.narrowing(node.test)
-            then = self.narrowed(when).branch().expr(node.body)
-            otherwise = self.narrowed(unless).branch().expr(node.orelse)
+            then = self.narrowed(when).expr(node.body)
+            otherwise = self.narrowed(unless).expr(node.orelse)
             return conditional(
                 test,
                 then,
@@ -876,7 +957,6 @@ class Translator:
         return replace(
             self.binding(parameters),
             inner=(*self.inner, *spelled.values()),
-            comprehending=True,
         )
 
     def conditions(self, ifs: list[ast.expr]) -> tuple[list[Expr], "Translator"]:
@@ -1544,7 +1624,7 @@ class Translator:
             values.append(translate(here, operand))
             when, unless = here.narrowing(operand)
             proven = when if isinstance(node.op, ast.And) else unless
-            here = here.narrowed(proven).branch()
+            here = here.narrowed(proven)
         return values
 
     def narrowed(self, types: dict[str, Type]) -> "Translator":
@@ -1632,17 +1712,11 @@ class Translator:
 
     def compare(self, node: ast.Compare) -> Expr:
         compared = self.datetimes_compared(node)
-        left = compared(self, node.left)
-        # a < b < c evaluates c only when a < b holds.
-        rights = [
-            compared(self.branch() if position else self, right_node)
-            for position, right_node in enumerate(node.comparators)
-        ]
+        left = compared(node.left)
+        rights = [compared(right_node) for right_node in node.comparators]
         return self.chain(node, 0, left, rights)
 
-    def datetimes_compared(
-        self, node: ast.Compare
-    ) -> Callable[["Translator", ast.expr], Expr]:
+    def datetimes_compared(self, node: ast.Compare) -> Callable[[ast.expr], Expr]:
         """How the operands of a comparison are translated: as they are, or,
         where they are datetimes, as the milliseconds since the epoch, which
         order the moments as Python orders them. A datetime is not a JSON value
@@ -1650,7 +1724,7 @@ class Translator:
         operands = [node.left, *node.comparators]
         moments = [self.datetime_moment(operand) is not None for operand in operands]
         if not any(moments):
-            return Translator.expr
+            return self.expr
         if not all(isinstance(op, tuple(COMPARISONS)) for op in node.ops):
             raise CompileError(
                 "datetimes are compared with ==, !=, <, <=, > and >=", node
@@ -1663,8 +1737,8 @@ class Translator:
                 other,
             )
 
-        def millis(here: Translator, operand: ast.expr) -> Expr:
-            moment = here.datetime_millis(operand)
+        def millis(operand: ast.expr) -> Expr:
+            moment = self.datetime_millis(operand)
             assert moment is not None
             return moment
 
@@ -2029,16 +2103,18 @@ class Translator:
         if target.startswith("sfnx.context."):
             # A method of the Context Object, which is a dict.
             target = ""
-        if target == "sfnx.task":
-            return self.task_call(node)
-        if target == "sfnx.activity":
-            return self.activity_call(node)
-        if target.startswith("sfnx.aws."):
-            return self.operation_call(node, target)
+        kind = state_kind(target)
+        if kind is not None:
+            if self.task is not None and node is self.task.node:
+                return self.task.value
+            function = state_function(node, target)
+            raise CompileError(
+                f"{function}() makes a {kind} state; call it on its own line or "
+                f"assign its result: result = {function}(...)",
+                node,
+            )
         if target == "sfnx.jsonata":
             return self.jsonata(node)
-        if target.startswith("sfnx.") and target[5:] in COMPOSED:
-            return self.composed_call(node, target[5:])
         if target.startswith("sfnx."):
             raise CompileError(
                 f"{ast.unparse(node.func)}() makes a state and has no value; "
@@ -2806,8 +2882,11 @@ class Translator:
     def returned_value(
         self, name: str, passed: dict[str, Expr], returned: ast.expr
     ) -> Expr:
-        """What a function returns, which reads its parameters and the
-        variables of the machine, not those bound around the call."""
+        return self.calling(name, passed).expr(returned)
+
+    def calling(self, name: str, passed: dict[str, Expr]) -> "Translator":
+        """The one for what a function returns, which reads its parameters and
+        the variables of the machine, not those bound around the call."""
         bindings = {**self.bindings, **self.hidden}
         function = replace(
             self,
@@ -2815,7 +2894,7 @@ class Translator:
             hidden={},
             inlining=(*self.inlining, name),
         )
-        return function.binding(passed).expr(returned)
+        return function.binding(passed)
 
     def json_loads(self, node: ast.Call) -> Expr:
         if node.keywords or len(node.args) != 1:
@@ -3215,10 +3294,19 @@ class Translator:
                 f"{node.id} is not imported; write from sfnx import {node.id}", node
             )
 
-    def task_call(self, node: ast.Call) -> Expr:
-        """task(resource, arguments, timeout=, heartbeat=, role=). The value is
-        $states.result, which the statement assigns or returns."""
-        self.admit(node, "task", "Task")
+    def state_call(self, node: ast.Call) -> StateCall:
+        """The state a call makes, whose arguments make none of their own."""
+        target = qualified(node.func, self.names) or ""
+        if target == "sfnx.task":
+            return self.task_call(node)
+        if target == "sfnx.activity":
+            return self.activity_call(node)
+        if target.startswith("sfnx.aws."):
+            return self.operation_call(node, target)
+        return self.composed_call(node, target[5:])
+
+    def task_call(self, node: ast.Call) -> StateCall:
+        """task(resource, arguments, timeout=, heartbeat=, role=)."""
         if not node.args or len(node.args) > 2:
             raise CompileError(
                 "task takes a resource ARN and its arguments: "
@@ -3229,10 +3317,9 @@ class Translator:
         arguments = node.args[1] if len(node.args) == 2 else None
         return self.task_state(node, resource, called, arguments, node.keywords)
 
-    def activity_call(self, node: ast.Call) -> Expr:
+    def activity_call(self, node: ast.Call) -> StateCall:
         """activity(resource, input, timeout=, heartbeat=, retry=): a Task that
         waits for a worker of the activity to send back its result."""
-        self.admit(node, "activity", "Task")
         if not node.args or len(node.args) > 2:
             raise CompileError(
                 "activity takes the activity ARN and its input: "
@@ -3260,23 +3347,11 @@ class Translator:
         arguments = node.args[1] if len(node.args) == 2 else None
         return self.task_state(node, resource, called, arguments, node.keywords)
 
-    def operation_call(self, node: ast.Call, target: str) -> Expr:
+    def operation_call(self, node: ast.Call, target: str) -> StateCall:
         """aws.sdk.<service>.<operation>(...) and aws.optimized.<service>.
         <operation>(...): a Task calling the operation, whose keyword arguments
         in PascalCase are its Arguments."""
         segments = target.split(".")
-        if not (
-            len(segments) == 5
-            and segments[2] in {"sdk", "optimized"}
-            and segments[4] != "errors"
-        ):
-            raise CompileError(
-                "call an operation of a service: aws.sdk.<service>.<operation>"
-                "(...), such as aws.sdk.dynamodb.update_item(...), or "
-                "aws.optimized.<service>.<operation>(...)",
-                node,
-            )
-        self.admit(node, ast.unparse(node.func), "Task")
         suffix, pattern = integration_pattern(node)
         try:
             resource = operation_resource(*segments[2:])
@@ -3316,11 +3391,8 @@ class Translator:
         called: Integration,
         arguments_node: ast.expr | None,
         keywords: list[ast.keyword],
-    ) -> Expr:
-        # Nothing inside the call makes a Task of its own.
-        arguments, options = replace(self, accepts_task=False).task_arguments(
-            node, called, arguments_node, keywords
-        )
+    ) -> StateCall:
+        arguments, options = self.task_arguments(node, called, arguments_node, keywords)
         state: dict[str, object] = {"Type": "Task", "Resource": resource}
         if arguments is not None:
             state["Arguments"] = arguments
@@ -3337,49 +3409,14 @@ class Translator:
         target = called_target(resource, state.get("Arguments"))
         if target is not None:
             name = f"{name} {target}"
-        self.found.task = StateCall(node, name, state, retry_option(node))
-        # A successful call has a JSON result, including null. Reading that
-        # result itself cannot fail; reading a field of it still may.
-        return expression(
-            "$states.result", type=called.result, defined=True, total=True
-        )
+        return StateCall(node, name, state, retry_option(node), called.result)
 
-    def admit(self, node: ast.Call, function: str, kind: str) -> None:
-        """Whether a call that makes a state can be here."""
-        if not self.accepts_task:
-            raise CompileError(
-                f"{function}() makes a {kind} state; call it on its own line or "
-                f"assign its result: result = {function}(...)",
-                node,
-            )
-        if self.comprehending:
-            raise CompileError(
-                f"{function}() in a comprehension would need a state per item; "
-                "use inline_map or a for loop",
-                node,
-            )
-        if self.conditional:
-            raise CompileError(
-                f"{function}() here would run whether or not this part is taken; "
-                "call it inside an if statement",
-                node,
-            )
-        if self.found.task is not None:
-            raise CompileError(
-                "one task() or parallel() per line; assign each result to its "
-                "own variable",
-                node,
-            )
-
-    def composed_call(self, node: ast.Call, function: str) -> Expr:
+    def composed_call(self, node: ast.Call, function: str) -> StateCall:
         """parallel() or a map: a state built from functions compiled as scopes
-        of their own. The value is its result."""
-        self.admit(node, function, COMPOSED[function])
-        # Nothing in its arguments makes a state of its own.
-        state, result = self.compose(replace(self, accepts_task=False), node, function)
+        of their own."""
+        state, result = self.compose(self, node, function)
         name = "parallel" if function == "parallel" else "map"
-        self.found.task = StateCall(node, name, state, retry_option(node))
-        return expression("$states.result", type=result, defined=True, total=True)
+        return StateCall(node, name, state, retry_option(node), result)
 
     def task_arguments(
         self,
@@ -3389,11 +3426,10 @@ class Translator:
         keywords: list[ast.keyword],
     ) -> tuple[Expr | None, dict[str, Expr]]:
         arguments = None
-        found = Found()
         callback = called.pattern == ".waitForTaskToken"
         if arguments_node is not None:
             readable = called.pattern in TOKENED
-            inside = replace(self, token_readable=readable, found=found)
+            inside = replace(self, token_readable=readable)
             arguments = inside.expr(arguments_node)
             check_arguments(arguments_node, called)
         elif called.required:
@@ -3402,7 +3438,7 @@ class Translator:
                 "pass them as task(resource, {...})",
                 node,
             )
-        if callback and not found.token_read:
+        if callback and not (arguments and reads_token(arguments)):
             raise CompileError(
                 "a .waitForTaskToken task waits for its token to come back; pass "
                 'context["Task"]["Token"] in the arguments',
@@ -3460,14 +3496,12 @@ class Translator:
                 "the function a map calls receives the item and its index",
                 key,
             )
-        if parent == CONTEXT and name == "Task":
-            if not self.token_readable:
-                raise CompileError(
-                    "the task token exists only in the arguments of a "
-                    ".waitForTaskToken, .sync or .sync:2 task",
-                    key,
-                )
-            self.found.token_read = True
+        if parent == CONTEXT and name == "Task" and not self.token_readable:
+            raise CompileError(
+                "the task token exists only in the arguments of a "
+                ".waitForTaskToken, .sync or .sync:2 task",
+                key,
+            )
 
     def truncate(self, number: Expr) -> Expr:
         """int(x): towards zero, as Python truncates. $floor alone takes -1.5
@@ -3520,6 +3554,72 @@ class Translator:
             return binary(kind, "=", literal(names[0]), COMPARE, boolean, True)
         choices = array([literal(n) for n in names])
         return binary(kind, "in", choices, COMPARE, boolean, True)
+
+
+@dataclass(frozen=True)
+class StatePlace:
+    """A call that makes a state, in the expression of a statement:
+    the Translator for that part of it, and how often the part runs."""
+
+    translator: Translator
+    node: ast.Call
+    runs: Runs
+
+    def check(self, alone: bool) -> None:
+        """Reject a call that a statement cannot make a state of. alone: no
+        other call before it in the statement makes one."""
+        target = qualified(self.node.func, self.translator.names) or ""
+        function = state_function(self.node, target)
+        if self.runs is Runs.PER_ITEM:
+            raise CompileError(
+                f"{function}() in a comprehension would need a state per item; "
+                "use inline_map or a for loop",
+                self.node,
+            )
+        if self.runs is Runs.PERHAPS:
+            raise CompileError(
+                f"{function}() here would run whether or not this part is taken; "
+                "call it inside an if statement",
+                self.node,
+            )
+        if self.runs is Runs.AGAIN or not alone:
+            raise CompileError(
+                "one task() or parallel() per line; assign each result to its "
+                "own variable",
+                self.node,
+            )
+
+
+def state_kind(target: str) -> str | None:
+    """The type of the state a call of target makes, for one that makes one."""
+    if target in {"sfnx.task", "sfnx.activity"} or target.startswith("sfnx.aws."):
+        return "Task"
+    return COMPOSED.get(target[5:]) if target.startswith("sfnx.") else None
+
+
+def state_function(node: ast.Call, target: str) -> str:
+    """How a message names the function of a call that makes a state, which
+    has to be one that Step Functions can call."""
+    if not target.startswith("sfnx.aws."):
+        return target[5:]
+    segments = target.split(".")
+    if not (
+        len(segments) == 5
+        and segments[2] in {"sdk", "optimized"}
+        and segments[4] != "errors"
+    ):
+        raise CompileError(
+            "call an operation of a service: aws.sdk.<service>.<operation>"
+            "(...), such as aws.sdk.dynamodb.update_item(...), or "
+            "aws.optimized.<service>.<operation>(...)",
+            node,
+        )
+    return ast.unparse(node.func)
+
+
+def reads_token(value: Expr) -> bool:
+    """Whether a value reads the token of the task it is given to."""
+    return any(path[:2] == ("context", "Task") for path in states_read(value.code))
 
 
 def unknown(node: ast.expr, hint: str, purpose: str, parameter: bool = False) -> str:
