@@ -3,7 +3,7 @@ name = "sfnx"
 dynamic = ["version"]
 description = "Write the intent of an AWS Step Functions workflow in Python and compile it to readable Amazon States Language in JSONata mode"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "Takashi Iwamoto" }]
 keywords = ["aws", "step-functions", "states-language", "asl", "jsonata", "workflow"]
@@ -12,7 +12,6 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -43,9 +42,7 @@ Issues = "https://github.com/iwamot/sfnx/issues"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
-    # Runs on Python 3.12 and later; tests/conftest.py leaves out the tests that
-    # use it on 3.11.
-    "footfault==0.19.0; python_version >= '3.12'",
+    "footfault==0.19.0",
     "hypothesis==6.179.0",
     "jsonata-python==0.7.2",
     "pip-licenses==6.0.2",

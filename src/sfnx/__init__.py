@@ -17,7 +17,6 @@ try:
 except ImportError:
     __version__ = "0.0.0+unknown"
 
-F = TypeVar("F", bound=Callable[..., object])
 # A result has the type its annotation declares (a TypedDict class, str, ...):
 # a type variable only the return type mentions leaves that to the annotation.
 R = TypeVar("R", bound=Mapping[str, object])
@@ -25,14 +24,16 @@ V = TypeVar("V")
 
 
 @overload
-def state_machine(function: F, /) -> F: ...
+def state_machine[F: Callable[..., object]](function: F, /) -> F: ...
 
 
 @overload
-def state_machine(*, timeout: int | None = None) -> Callable[[F], F]: ...
+def state_machine[F: Callable[..., object]](
+    *, timeout: int | None = None
+) -> Callable[[F], F]: ...
 
 
-def state_machine(
+def state_machine[F: Callable[..., object]](
     function: F | None = None, /, *, timeout: int | None = None
 ) -> F | Callable[[F], F]:
     """Mark a function as a state machine: its parameter is the execution input
