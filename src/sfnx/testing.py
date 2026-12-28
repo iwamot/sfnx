@@ -683,10 +683,21 @@ class NullRead(jsonata.Jsonata.JFunction):
                 "D3070: The single argument form of the sort function can only be"
                 " applied to an array of strings or an array of numbers"
             )
+        if self.name == "sort" and written[1:] not in ([], [None]):
+            written[1] = in_order(written[1])
         return self.built_in.call(input, written)
 
     def get_number_of_args(self) -> int:
         return self.built_in.get_number_of_args()
+
+
+def in_order(comparator: object) -> Callable[[object, object], int]:
+    """The function of $sort as jsonata-python takes one: Step Functions moves
+    an item before an earlier one only where the function says so, and leaves
+    the others in the order they came (measured), where jsonata-python turns
+    around those the function orders neither way."""
+    compare = Functions.Comparator(comparator).compare
+    return lambda later, earlier: -1 if compare(earlier, later) > 0 else 0
 
 
 def with_nulls_read(name: str, args: list) -> list:
