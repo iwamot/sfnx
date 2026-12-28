@@ -809,6 +809,34 @@ def but_for(one: Translator, other: Translator, *changed: str) -> bool:
     return all(getattr(one, n) is getattr(other, n) for n in names)
 
 
+def test_a_part_reads_the_names_it_binds_and_a_function_called_in_it_does_not():
+    outer = replace(
+        translator(),
+        bindings={name: expression(f"${name}", type=of(NUMBER)) for name in "xy"},
+    )
+    for first, second in itertools.product([[], ["x"], ["z"], ["x", "z"]], repeat=2):
+        given = outer.binding({name: literal(f"1{name}") for name in first})
+        made = given.binding({name: literal(f"2{name}") for name in second})
+        for name in "xyz":
+            if name in second:
+                assert made.bindings[name] == literal(f"2{name}")
+            elif name in first:
+                assert made.bindings[name] == literal(f"1{name}")
+            else:
+                assert made.bindings.get(name) == outer.bindings.get(name)
+            passed = {"p": literal(3)}
+            assert made.returned_value("f", passed, parsed("p")) == literal(3)
+            if name in outer.bindings:
+                read = made.returned_value("f", passed, parsed(name))
+                assert read == outer.bindings[name]
+            else:
+                rejects(
+                    functools.partial(made.returned_value, "f", passed, parsed(name)),
+                    f"{name} is not assigned here",
+                )
+        assert but_for(made, given, "bindings", "hidden")
+
+
 def test_a_part_that_does_not_always_run_differs_in_that_alone():
     for given in around():
         made = given.branch()
@@ -835,7 +863,7 @@ def test_a_comprehension_reads_its_variables_and_the_others_as_they_were():
         assert made.hides([]) >= given.hides([])
         assert made.comprehending
         assert given.bindings == before
-        assert but_for(made, given, "bindings", "inner", "comprehending")
+        assert but_for(made, given, "bindings", "hidden", "inner", "comprehending")
 
 
 def test_narrowing_changes_the_types_proven_and_nothing_else():

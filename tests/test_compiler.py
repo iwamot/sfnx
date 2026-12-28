@@ -551,6 +551,51 @@ def test_a_loop_compiled_again_for_wider_types_keeps_the_names_written():
         assert scope_states(definition).keys() & names.keys() == written
 
 
+def test_a_function_called_in_an_expression_reads_the_variables_of_the_machine():
+    """a and b are the names a comparison of items is written with, and k is
+    bound again around the calls."""
+    helpers = [
+        "def scaled(x: int):",
+        "    return x * a - b",
+        "def moved(k: int):",
+        "    return scaled(k) + 1",
+        "def added(x: int):",
+        "    return x + k",
+        "def twice(k: int):",
+        "    return added(k) + added(1)",
+    ]
+    places = [
+        "[{0}(y) for y in xs]",
+        "[{0}(k) for k in xs]",
+        "{{str(k): {0}(1) for k in xs}}",
+        "any({0}(k) > 5 for k in xs)",
+        "sorted(xs, key=lambda k: {0}(k))",
+        "sorted(xs, key=lambda y: {0}(y), reverse=True)",
+        "max(xs, key=lambda a: {0}(a))",
+        "[{0}({0}(k))]",
+    ]
+    given: dict[str, object] = {"xs": [3, 1, 2], "a": -1, "b": 4, "k": 10}
+    for place, name, optimizing in itertools.product(
+        places, ["scaled", "moved", "added", "twice"], [False, True]
+    ):
+        body = [f'    {n}: int = input["{n}"]' for n in "abk"]
+        body += ['    xs: list[int] = input["xs"]', *(f"    {h}" for h in helpers)]
+        body += [f"    return {place.format(name)}"]
+        main = "\n".join(["def main(input):", *body])
+        source = f"from sfnx import state_machine\n@state_machine\n{main}"
+        names: dict[str, object] = {"given": given}
+        exec(f"{main}\nexpected = main(given)", names)
+        try:
+            definition = emitted(definitions(source, "a.py", False, optimizing)["main"])
+        except CompileError as exc:
+            # A comprehension over k cannot read the k of the machine.
+            assert "choose another name" in str(exc)
+            assert "for k in" in place and name in {"added", "twice"}
+            continue
+        assert isinstance(definition, dict)
+        assert testing.run(definition, given).output == names["expected"]
+
+
 def test_renamed_statements_do_the_same_under_the_new_names():
     code = "y = x + 1\nz = [x * y for x in [1, 2]]\ntry:\n    q = y / 0\n"
     code += "except ZeroDivisionError as e:\n    x = str(e)\nf = (lambda x: x + y)(3)"
