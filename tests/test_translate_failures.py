@@ -32,12 +32,12 @@ CACHES = [
 def translator() -> Translator:
     """One of a statement that can become a Task, with no variable to read."""
 
-    def compose(call: ast.Call, kind: str) -> tuple[dict[str, object], None]:
+    def compose(
+        translator: Translator, call: ast.Call, kind: str
+    ) -> tuple[dict[str, object], None]:
         raise AssertionError(kind)
 
-    made = Translator({}, {}, {}, {}, set(), compose, {})
-    made.accepts_task = True
-    return made
+    return Translator({}, {}, {}, {}, set(), compose, {}, accepts_task=True)
 
 
 def the_failure_comes_out_as_it_is(result: Result) -> None:
@@ -78,24 +78,20 @@ def test_an_operation_leaves_its_task_for_the_statement_only_when_it_is_known():
 
     def the_whole_task_is_left_or_none_of_it(result: Result) -> None:
         if result.failures():
-            assert given.task is None
+            assert given.found.task is None
         else:
             assert result.return_value.code == "$states.result"
-            assert given.task is not None
-            assert given.task.node is call
-            assert emitted(given.task.state) == state
-
-    def the_statement_can_still_take_a_task(result: Result) -> None:
-        assert given.accepts_task
+            assert given.found.task is not None
+            assert given.found.task.node is call
+            assert emitted(given.found.task.state) == state
 
     check(
         run(
             given.operation_call,
             args=[call, "sfnx.aws.sdk.dynamodb.get_item"],
             patches=DATA,
-            reset=[given, *CACHES],
+            reset=[given.found, *CACHES],
         ),
         the_whole_task_is_left_or_none_of_it,
-        the_statement_can_still_take_a_task,
         the_failure_comes_out_as_it_is,
     )
