@@ -273,6 +273,51 @@ class Handler:
 Enclosing = dict[str, tuple[list[Handler], ...]]
 
 
+@dataclass(frozen=True)
+class Draft:
+    """What the passes rewrite: the states of a machine, a branch or a Map
+    processor, and what is known of them beside their fields. A pass gives
+    a new one and leaves the one it is given as it is, the states in it
+    included."""
+
+    start: str
+    states: dict[str, dict[str, object]]
+    # The try bodies each state is in.
+    enclosing: Enclosing = field(default_factory=dict)
+    # The first rounds of loops already taken, kept while the passes run
+    # again, so that a loop gives up its first round once however often they
+    # run: the Choices each transition went past so in thread_first_rounds,
+    # by the state that holds it and which of its parts does, counted as
+    # holders_of gives them, and the Choices that take_in_choices took in a
+    # Choice that leads back to itself, the first and the second by name.
+    passed: dict[tuple[str, int], frozenset[str]] = field(default_factory=dict)
+    taken_in: frozenset[tuple[str, str]] = frozenset()
+
+    def definition(self) -> dict[str, object]:
+        return {"StartAt": self.start, "States": self.states}
+
+    def past(self, name: str, part: int) -> frozenset[str]:
+        """The Choices a transition of the state went past so."""
+        return self.passed.get((name, part), frozenset())
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """A check of sfnx.legality that kept a pass from a move, and where."""
+
+    where: str
+    reason: Reject
+
+
+class Pass(Protocol):
+    """A function from the states to the states rewritten, and each move a check
+    refused."""
+
+    __name__: str
+
+    def __call__(self, draft: Draft, /) -> tuple[Draft, list[Refusal]]: ...
+
+
 @dataclass
 class Checkpoint:
     """Everything a loop attempt can change, to try it again with wider types."""
@@ -3803,10 +3848,7 @@ def starting(loop: ast.For) -> Origin:
     return Origin(loop, "loop start", header=True)
 
 
-def fold_into_catching_tasks(
-    definition: dict[str, object],
-    enclosing: Enclosing,
-) -> None:
+def fold_into_catching_tasks(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """The Pass or the Succeed right after a Task, a Parallel or a Map with a
     Catch, in the state's Assign or as its Output, as a hand-writer assigns
     and returns in the state whose failures the Catch takes: a failure of the
@@ -3833,78 +3875,89 @@ def fold_into_catching_tasks(
     Assign evaluates already, and nothing else of `$states` than the context
     the two share."""
     # This takes away UD-PASS-NOT-CATCHABLE where it can.
-    states = definition["States"]
-    assert isinstance(states, dict)
+    refusals: list[Refusal] = []
     folded = True
     while folded:
         folded = False
-        led = leading(states)
-        for name, task in states.items():
-            after = task.get("Next")
-            safe = after is not None and failsafe(
-                {k: v for k, v in states[after].items() if k in {"Assign", "Output"}}
-            )
-            if (
-                task["Type"] not in {"Task", "Parallel", "Map"}
-                or "Catch" not in task
-                or "Output" in task
-                or after is None
-                or set(led[after]) != {name}
-            ):
-                continue
-            where = "fold_into_catching_tasks"
-            if refused(
-                None
-                if safe
-                or not takes_evaluation(task, "Catch")
-                or same_tries(enclosing.get(after, ()), enclosing[name])
-                else Reject.OTHER_HANDLERS,
-                where,
-            ) or refused(
-                Reject.HANDLER_TAKES_FAILURE if retries_evaluation(task) else None,
-                where,
-            ):
-                continue
-            following = states[after]
-            kind = following["Type"]
-            # A catcher that leads there too still needs the state; a Succeed
-            # stays for it, where a Pass would have to be written twice.
-            shared = led[after].count(name) > 1
-            if shared and kind != "Succeed":
-                continue
-            fields = set(following) - {"Type", "Comment"}
-            if not (
-                (kind == "Pass" and fields == {"Assign", "Next"})
-                or (kind == "Succeed" and fields == {"Output"})
-            ):
-                continue
-            moved = read_after_a_call(task, following)
+        led = leading(draft.states)
+        for name in draft.states:
+            moved = read_in_the_call(draft, name, led)
             if isinstance(moved, Reject):
-                refused(moved, where)
-                continue
-            exposed = assigned_before_failures(assigns(task), following)
-            if refused(
-                Reject.EXPOSES_PARTIAL_ASSIGN
-                if not safe and caught_reads(task, live_reads(states)) & exposed
-                else None,
-                where,
-            ):
-                continue
-            if kind == "Pass":
-                values = then(assigns(task), assigns(moved))
-                task = states[name] = assign_before(task, "Next", values)
-                task["Next"] = moved["Next"]
-            else:
-                del task["Next"]
-                task["Output"] = moved["Output"]
-                task["End"] = True
-            comment = joined_comments(task.get("Comment"), following.get("Comment"))
-            if comment is not None:
-                task["Comment"] = comment
-            if not shared:
-                del states[after]
-            folded = True
-            break
+                refusals.append(Refusal("fold_into_catching_tasks", moved))
+            elif moved is not None:
+                draft = with_next_folded(draft, name, moved)
+                folded = True
+                break
+    return draft, refusals
+
+
+def read_in_the_call(
+    draft: Draft, name: str, led: dict[str, list[str]]
+) -> dict[str, object] | Reject | None:
+    """The Pass or the Succeed after a Task, a Parallel or a Map as the state
+    itself evaluates it, where it goes in the state as
+    fold_into_catching_tasks says. Refused where a check finds that it does
+    not, and None where the states are not such."""
+    task = draft.states[name]
+    after = task.get("Next")
+    if (
+        task["Type"] not in {"Task", "Parallel", "Map"}
+        or "Catch" not in task
+        or "Output" in task
+        or not isinstance(after, str)
+        or set(led[after]) != {name}
+    ):
+        return None
+    following = draft.states[after]
+    safe = failsafe({k: v for k, v in following.items() if k in {"Assign", "Output"}})
+    if (
+        not safe
+        and takes_evaluation(task, "Catch")
+        and not same_tries(
+            draft.enclosing.get(after, ()), draft.enclosing.get(name, ())
+        )
+    ):
+        return Reject.OTHER_HANDLERS
+    if retries_evaluation(task):
+        return Reject.HANDLER_TAKES_FAILURE
+    kind = following["Type"]
+    # A catcher that leads there too still needs the state; a Succeed stays
+    # for it, where a Pass would have to be written twice.
+    if led[after].count(name) > 1 and kind != "Succeed":
+        return None
+    fields = set(following) - {"Type", "Comment"}
+    if not (
+        (kind == "Pass" and fields == {"Assign", "Next"})
+        or (kind == "Succeed" and fields == {"Output"})
+    ):
+        return None
+    moved = read_after_a_call(task, following)
+    if isinstance(moved, Reject):
+        return moved
+    exposed = assigned_before_failures(assigns(task), following)
+    if not safe and caught_reads(task, live_reads(draft.states)) & exposed:
+        return Reject.EXPOSES_PARTIAL_ASSIGN
+    return moved
+
+
+def with_next_folded(draft: Draft, name: str, moved: dict[str, object]) -> Draft:
+    """The states with what the Pass or the Succeed after a state does in the
+    state, as moved has it. The one after stays where a catcher of the state
+    leads there too."""
+    task = draft.states[name]
+    after = task["Next"]
+    assert isinstance(after, str)
+    if moved["Type"] == "Pass":
+        values = then(assigns(task), assigns(moved))
+        whole = {**assign_before(task, "Next", values), "Next": moved["Next"]}
+    else:
+        rest = {key: value for key, value in task.items() if key != "Next"}
+        whole = {**rest, "Output": moved["Output"], "End": True}
+    whole = commented_with(whole, moved.get("Comment"), after=True)
+    states = {**draft.states, name: whole}
+    if after not in leading(states):
+        del states[after]
+    return replace(draft, states=states)
 
 
 def read_after_a_call(
@@ -4248,68 +4301,6 @@ COMPARED = re.compile(rf"\$(\w+) (=|!=|<=|>=|<|>) ({LITERAL})")
 Known = dict[str, object]
 
 
-@dataclass(frozen=True)
-class Draft:
-    """What the passes rewrite: the states of a machine, a branch or a Map
-    processor, and what is known of them beside their fields. A pass gives
-    a new one and leaves the one it is given as it is, the states in it
-    included."""
-
-    start: str
-    states: dict[str, dict[str, object]]
-    # The try bodies each state is in.
-    enclosing: Enclosing = field(default_factory=dict)
-    # The first rounds of loops already taken, as Rounds says.
-    passed: dict[tuple[str, int], frozenset[str]] = field(default_factory=dict)
-    taken_in: frozenset[tuple[str, str]] = frozenset()
-
-    def definition(self) -> dict[str, object]:
-        return {"StartAt": self.start, "States": self.states}
-
-
-@dataclass(frozen=True)
-class Refusal:
-    """A check of sfnx.legality that kept a pass from a move, and where."""
-
-    where: str
-    reason: Reject
-
-
-class Pass(Protocol):
-    """A function from the states to the states rewritten, and each move a check
-    refused."""
-
-    __name__: str
-
-    def __call__(self, draft: Draft, /) -> tuple[Draft, list[Refusal]]: ...
-
-
-def in_place(step: Callable[..., None], *kept: Literal["rounds", "enclosing"]) -> Pass:
-    """A pass that rewrites the definition it is given, and what it is given of
-    what is kept beside it, as one that gives a new Draft. It logs its own
-    refusals."""
-
-    @functools.wraps(step)
-    def run(draft: Draft) -> tuple[Draft, list[Refusal]]:
-        states = {n: each_part(s, own_assign) for n, s in draft.states.items()}
-        definition: dict[str, object] = {"StartAt": draft.start, "States": states}
-        rounds = Rounds(draft.passed, draft.taken_in)
-        enclosing = dict(draft.enclosing)
-        given = {"rounds": rounds, "enclosing": enclosing}
-        step(definition, **{name: given[name] for name in kept})
-        start, states = definition["StartAt"], definition["States"]
-        assert isinstance(start, str) and isinstance(states, dict)
-        taken_in = frozenset(rounds.taken_in)
-        return Draft(start, states, enclosing, rounds.passed, taken_in), []
-
-    return run
-
-
-def own_assign(part: dict[str, object], _: int) -> dict[str, object]:
-    """The part with an Assign of its own, which may be written into."""
-    return {**part, "Assign": dict(assigns(part))} if "Assign" in part else dict(part)
-
-
 def each_part(
     state: dict[str, object],
     change: Callable[[dict[str, object], int], dict[str, object]],
@@ -4325,33 +4316,7 @@ def each_part(
     return change({**state, **inner}, 0)
 
 
-class Rounds:
-    """The first rounds of loops already taken, kept while the passes run
-    again, so that a loop gives up its first round once however often they
-    run: the Choices each transition went past so in thread_choices, and the
-    Choices that take_in_choices took in a Choice that leads back to itself."""
-
-    def __init__(
-        self,
-        passed: dict[tuple[str, int], frozenset[str]] | None = None,
-        taken_in: Iterable[tuple[str, str]] = (),
-    ) -> None:
-        # By the state that holds the transition, and by which of its parts
-        # does, counted as holders_of gives them.
-        self.passed = dict(passed or {})
-        # The first Choice and the second, by name.
-        self.taken_in = set(taken_in)
-
-    def at(self, name: str, position: int) -> frozenset[str]:
-        """The Choices a transition of the state went past so."""
-        return self.passed.get((name, position), frozenset())
-
-
-def thread_choices(
-    definition: dict[str, object],
-    enclosing: Enclosing,
-    rounds: Rounds | None = None,
-) -> None:
+def thread_choices(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """Each transition into a Choice whose tests are decided by values known
     along it, as the transition to where the Choice would send it: a flag that
     each path assigns a value written in the source, such as the stage a saga
@@ -4363,113 +4328,183 @@ def thread_choices(
     read no part of `$states` that is the Choice's own, which is another
     state's there; the execution's input reads the same. A name that
     transition assigns, which they would read before it is assigned, they
-    read as the expression the transition assigns, once for each Choice it
-    goes past, as below."""
-    states = definition["States"]
-    assert isinstance(states, dict)
-    # With rounds, a transition goes past a Choice whose Assign reads what it
-    # assigns, or that leads back to the Choice it is in, once, as in the
-    # first round of a loop whose first test it decides: taking each round
-    # in would run the loop as the file compiles, and never end for a loop
-    # that does not. Rounds records the Choices each transition went past so.
+    read as the expression the transition assigns, which only
+    thread_first_rounds does, once for each Choice it goes past."""
+    return threaded(draft, first_rounds=False)
+
+
+def thread_first_rounds(draft: Draft) -> tuple[Draft, list[Refusal]]:
+    """What thread_choices does, and past a Choice whose Assign reads what the
+    transition assigns, or that leads back to the Choice the transition is
+    in, once, as in the first round of a loop whose first test it decides:
+    taking each round in would run the loop as the file compiles, and never
+    end for a loop that does not. The Draft notes the Choices each transition
+    went past so."""
+    return threaded(draft, first_rounds=True)
+
+
+def threaded(draft: Draft, first_rounds: bool) -> tuple[Draft, list[Refusal]]:
+    """What thread_choices does, and what thread_first_rounds does where
+    first_rounds is set."""
     # A path sent past a Choice no longer joins the others there, so what is
     # known where it goes may grow: follow the values again until no
     # transition moves.
+    refusals: list[Refusal] = []
     moved = True
     while moved:
-        decided_start = start_decided(definition)
-        moved = decided_start is not None
-        if decided_start is not None:
-            if rounds is not None and isinstance(definition["StartAt"], str):
-                # The Pass in the Choice's place went past none.
-                rounds.passed.pop((definition["StartAt"], 0), None)
-            definition.update(decided_start)
-            states = definition["States"]
-            assert isinstance(states, dict)
-        for name in unreachable(definition):
-            del states[name]
-        arriving = known_values(definition)
-        for name, state in list(states.items()):
-            for holder, key, known in exits(state, arriving[name]):
-                target = holder[key]
-                assert isinstance(target, str)
-                own = holder.get("Assign", {})
-                assert isinstance(own, dict)
-                taken: dict[str, object] = {}
-                sources: list[str] = []
-                place = name, position(state, holder)
-                before = rounds.at(*place) if rounds is not None else frozenset()
-                passed = set(before)
-                comment = holder.get("Comment")
-                seen = set()
-                while (
-                    states[target]["Type"] == "Choice"
-                    and NAMED not in states[target]
-                    and target not in seen
-                ):
-                    seen.add(target)
-                    decided = decide(states[target], known)
-                    if decided is None:
-                        break
-                    following, rule = decided
-                    assign = rule.get("Assign", {})
-                    assert isinstance(assign, dict)
-                    reads = {
-                        read
-                        for code in expressions_in(assign)
-                        for read in names_read(code)
-                    }
-                    current = then(own, taken)
-                    # A Task's, a Parallel's or a Map's own Assign has its
-                    # Catch and its retriers take a failure the Choice would
-                    # not, which an Assign that cannot fail does not have.
-                    where = "thread_choices"
-                    if assign and (
-                        (
-                            holder is state
-                            and refused(failure_escapes(state, assign), where)
-                        )
-                        or refused(
-                            context_invariant(expressions_in(assign), Differs.STATES),
-                            where,
-                        )
-                    ):
-                        break
-                    if assign and reads & current.keys():
-                        # Choices that lead to each other would each be gone
-                        # past again, round after round, where the way into
-                        # them changes on each.
-                        if rounds is None or target in passed:
-                            break
-                        read = read_into_transition(assign, current)
-                        if isinstance(read, Reject):
-                            refused(read, "read_into_transition")
-                            break
-                        assign = read
-                        passed.add(target)
-                        rounds.passed[place] = frozenset(passed)
-                    if assign:
-                        taken.update(assign)
-                        sources.append(target)
-                        comment = joined_comments(comment, rule.get("Comment"))
-                        known = assigned(known, assign)
-                    target = following
-                # A rule that leads back to the Choice it is in, as a loop's
-                # Default does, is taken as the first round, once.
-                stays = target == holder[key] and bool(taken)
-                if stays and (rounds is None or target in before):
-                    continue
-                if target != holder[key] or stays:
-                    if stays and rounds is not None:
-                        rounds.passed[place] = frozenset({*passed, target})
-                    holder[key] = target
-                    if taken:
-                        holder["Assign"] = then(own, taken)
-                        if comment is not None:
-                            holder["Comment"] = comment
-                        for source in sources:
-                            enclosing.update(narrow(enclosing, states, name, source))
-                    moved = True
+        moved = False
+        decided = start_decided(draft.definition())
+        if decided is not None:
+            start, states = decided["StartAt"], scope_states(decided)
+            assert isinstance(start, str)
+            # The Pass in the Choice's place went past none.
+            passed = {k: v for k, v in draft.passed.items() if k != (draft.start, 0)}
+            draft = replace(draft, start=start, states=states, passed=passed)
+            moved = True
+        draft = without_unreachable(draft)
+        arriving = known_values(draft.definition())
+        for name, state in draft.states.items():
+            for i, (holder, key, known) in enumerate(exits(state, arriving[name]), 1):
+                part = 0 if holder is state else i
+                way, refused_ = way_past_choices(draft, name, part, known, first_rounds)
+                refusals += refused_
+                moved = moved or way.target != holder[key] or bool(way.taken)
+                draft = with_way(draft, name, part, way)
+    return draft, refusals
+
+
+@dataclass(frozen=True)
+class Way:
+    """Where a transition goes past the Choices decided along it."""
+
+    target: str
+    # What the ways it takes through them assign, and the Choices that do.
+    taken: dict[str, object] = field(default_factory=dict)
+    sources: tuple[str, ...] = ()
+    comment: object = None
+    # The Choices it went past as the first round of a loop.
+    passed: frozenset[str] = frozenset()
+
+
+def way_past_choices(
+    draft: Draft, name: str, part: int, known: Known, first_rounds: bool
+) -> tuple[Way, list[Refusal]]:
+    """The way of a transition of a state, by which of its parts it is, past
+    each Choice that what is known on it decides, as thread_choices says. A
+    way that goes past none leads where the transition does and takes
+    nothing."""
+    holder = holders_of(draft.states[name])[part]
+    start = holder[leads_by(holder)]
+    assert isinstance(start, str)
+    before = draft.past(name, part)
+    way = Way(start, comment=holder.get("Comment"), passed=before)
+    refusals: list[Refusal] = []
+    seen: set[str] = set()
+    while (
+        draft.states[way.target]["Type"] == "Choice"
+        and NAMED not in draft.states[way.target]
+        and way.target not in seen
+    ):
+        seen.add(way.target)
+        decided = decide(draft.states[way.target], known)
+        if decided is None:
+            break
+        following, rule = decided
+        if not assigns(rule):
+            way = replace(way, target=following)
+            continue
+        # A Task's, a Parallel's or a Map's own Assign has its Catch and its
+        # retriers take a failure the Choice would not.
+        owner = draft.states[name] if part == 0 else None
+        current = then(assigns(holder), way.taken)
+        # Choices that lead to each other would each be gone past again, round
+        # after round, where the way into them changes on each.
+        once = first_rounds and way.target not in way.passed
+        assign = assigned_on_the_way(owner, current, assigns(rule), once)
+        if not isinstance(assign, dict):
+            refusals += [assign] if isinstance(assign, Refusal) else []
+            break
+        again = bool(variables_read(assigns(rule)) & current.keys())
+        known = assigned(known, assign)
+        way = Way(
+            following,
+            {**way.taken, **assign},
+            (*way.sources, way.target),
+            joined_comments(way.comment, rule.get("Comment")),
+            way.passed | {way.target} if again else way.passed,
+        )
+    if way.target != start or not way.taken:
+        return way, refusals
+    # A rule that leads back to the Choice it is in, as a loop's Default does,
+    # is taken as the first round, once.
+    if not first_rounds or start in before:
+        return Way(start, passed=way.passed), refusals
+    return replace(way, passed=way.passed | {start}), refusals
+
+
+def assigned_on_the_way(
+    owner: dict[str, object] | None,
+    current: dict[str, object],
+    assign: dict[str, object],
+    once: bool,
+) -> dict[str, object] | Refusal | None:
+    """What a Choice's rule assigns as a transition into the Choice assigns it,
+    where the transition assigns current and owner is the state whose own
+    Assign that is. Refused where a check finds that it would not do the
+    same, and None where it reads what the transition assigns, which is read
+    in place only where once is set."""
+    # An Assign that cannot fail has no failure the owner's Catch would take.
+    reason = failure_escapes(owner, assign) if owner is not None else None
+    reason = reason or context_invariant(expressions_in(assign), Differs.STATES)
+    if reason is not None:
+        return Refusal("thread_choices", reason)
+    if not variables_read(assign) & current.keys():
+        return assign
+    if not once:
+        return None
+    read = read_into_transition(assign, current)
+    return Refusal("read_into_transition", read) if isinstance(read, Reject) else read
+
+
+def with_way(draft: Draft, name: str, part: int, way: Way) -> Draft:
+    """The states with a transition of a state, by which of its parts it is,
+    on the way given."""
+    passed = draft.passed
+    if way.passed != draft.past(name, part):
+        passed = {**passed, (name, part): way.passed}
+
+    def led(holder: dict[str, object], i: int) -> dict[str, object]:
+        if i != part:
+            return holder
+        found = {**holder, leads_by(holder): way.target}
+        if way.taken:
+            found["Assign"] = then(assigns(holder), way.taken)
+            if way.comment is not None:
+                found["Comment"] = way.comment
+        return found
+
+    enclosing = draft.enclosing
+    for source in way.sources:
+        enclosing = narrow(enclosing, draft.states, name, source)
+    states = {**draft.states, name: each_part(draft.states[name], led)}
+    return replace(draft, states=states, enclosing=enclosing, passed=passed)
+
+
+def leads_by(part: dict[str, object]) -> str:
+    """The key of the transition of a part of a state."""
+    return "Next" if "Next" in part else "Default"
+
+
+def variables_read(node: object) -> set[str]:
+    """The variables the expressions of a part of a definition read."""
+    return {name for code in expressions_in(node) for name in names_read(code)}
+
+
+def without_unreachable(draft: Draft) -> Draft:
+    """The states without those no transition leads to any more."""
+    gone = set(unreachable(draft.definition()))
+    states = {name: state for name, state in draft.states.items() if name not in gone}
+    return replace(draft, states=states)
 
 
 def read_into_transition(
@@ -4948,9 +4983,7 @@ def with_default_merged(draft: Draft, name: str) -> Draft:
     )
 
 
-def take_in_choices(
-    definition: dict[str, object], rounds: Rounds, enclosing: Enclosing
-) -> None:
+def take_in_choices(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """A transition of a Choice that leads straight to another Choice takes in
     that one's tests, as a hand-writer lists the tests of `if a:` and the `if
     b:` right inside it, or right after it, in one Choice: a rule `c` becomes
@@ -4967,138 +5000,180 @@ def take_in_choices(
     name it would read, or spells one in a string, as the text of jsonata()
     may, which is not a read and stays as it is. The second stays for the
     other ways into it."""
-    states = definition["States"]
-    assert isinstance(states, dict)
+    refusals: list[Refusal] = []
     taken = True
     while taken:
         taken = False
-        for name, first in states.items():
-            if first["Type"] != "Choice":
-                continue
-            rules = first["Choices"]
-            assert isinstance(rules, list)
-            for index, rule in enumerate([*rules, first]):
-                key = "Next" if rule is not first else "Default"
-                target = rule[key]
-                second = states[target]
-                if target == name or second["Type"] != "Choice" or NAMED in second:
-                    continue
-                # A Choice that leads back to itself through Choices alone
-                # would be taken in again each time, as a loop unrolled
-                # without end, so it is taken in once into each Choice.
-                if (name, target) in rounds.taken_in:
-                    continue
-                values = rule.get("Assign", {})
-                assert isinstance(values, dict)
-                read = read_as_values(second, values)
-                if isinstance(read, Reject):
-                    refused(read, "take_in_choices")
-                    continue
-                later_rules, later_default, own = read
-                # Put the exit before the continuation: a last rule `a > 0`
-                # into another Choice, with an exit on Default, becomes
-                # `a <= 0` to that exit and continues on Default. Taking in
-                # that Default needs no copy of `a > 0` in every later rule.
-                # Same-path bounds already collapse to one comparison.
-                # Assign, Output and rule comments keep their own route.
-                if (
-                    rule is not first
-                    and index == len(rules) - 1
-                    and rule.keys() <= {"Condition", "Next"}
-                    and not (first.get("Assign") or "Output" in first)
-                    and states[first["Default"]]["Type"] != "Choice"
-                    and not circles(states, target)
-                ):
-                    condition = template_of(rule["Condition"])
-                    if isinstance(condition, str) and condition.startswith("{%"):
-                        opposite = opposite_numeric_test(condition[2:-2].strip())
-                        if opposite is not None and any(
-                            stronger_numeric_test(
-                                condition[2:-2].strip(),
-                                template_code(later["Condition"]),
-                            )
-                            is None
-                            for later in later_rules
-                        ):
-                            rule["Condition"] = composed(
-                                rule["Condition"], opposite, []
-                            )
-                            rule["Next"], first["Default"] = first["Default"], target
-                            swapped = {
-                                (name, index + 1): rounds.at(name, 0),
-                                (name, 0): rounds.at(name, index + 1),
-                            }
-                            rounds.passed.update(swapped)
-                            taken = True
-                            break
-                enclosing.update(narrow(enclosing, states, name, target))
-                if circles(states, target):
-                    rounds.taken_in.add((name, target))
-                # Each way out describes the transition it takes the place
-                # of, whose Assign it takes, as merge_choices does.
-                leading = rule.get("Comment") if rule is not first or values else None
-                if rule is not first:
-                    leading = joined_comments(leading, second.get("Comment"))
-                ways = [
-                    commented_with(
-                        {**later, "Assign": then(values, assigns(later))},
-                        leading,
-                    )
-                    for later in later_rules
-                ]
-                # Each way out went past what the transition it takes the place
-                # of went past, and what the second's own went past.
-                before = rounds.at(name, 0 if rule is first else index + 1)
-                passed = [rounds.at(name, i) for i in range(1, len(rules) + 1)]
-                passed_ways = [
-                    before | rounds.at(target, i) for i in range(1, len(ways) + 1)
-                ]
-                passed_rest = before | rounds.at(target, 0)
-                if rule is first:
-                    first["Choices"] = [*rules, *ways]
-                    first["Default"] = later_default
-                    passed += passed_ways
-                    rounds.passed[name, 0] = passed_rest
-                    if values or own:
-                        first["Assign"] = then(values, own)
-                else:
-                    test = rule["Condition"]
-                    ways = [
-                        {
-                            **way,
-                            "Condition": both(
-                                test, way["Condition"], first_follows=True
-                            ),
-                        }
-                        for way in ways
-                    ]
-                    rest = {**rule, "Next": later_default}
-                    if values or own:
-                        rest["Assign"] = then(values, own)
-                    rest = commented_with(rest, second.get("Comment"), after=True)
-                    passed[index : index + 1] = [*passed_ways, passed_rest]
-                    first["Choices"] = [
-                        *rules[:index],
-                        *ways,
-                        rest,
-                        *rules[index + 1 :],
-                    ]
-                rounds.passed.update({(name, i): p for i, p in enumerate(passed, 1)})
-                for way in [*first["Choices"], first]:
-                    if not way.get("Assign"):
-                        way.pop("Assign", None)
-                if rule is first:
-                    comment = joined_comments(
-                        first.get("Comment"), second.get("Comment")
-                    )
-                    if comment is not None:
-                        first["Comment"] = comment
+        for name, part in choice_ways(draft.states):
+            found = with_choice_joined(draft, name, part)
+            if isinstance(found, Reject):
+                refusals.append(Refusal("take_in_choices", found))
+            elif found is not None:
+                draft = found
                 taken = True
                 break
-            if taken:
-                break
-        for name in unreachable(definition):
-            del states[name]
+    return without_unreachable(draft), refusals
+
+
+def choice_ways(states: dict[str, dict[str, object]]) -> Iterator[tuple[str, int]]:
+    """Each transition of each Choice, by the Choice and which of its parts it
+    is: its rules in their order, then its Default, which is the Choice's
+    own."""
+    for name, state in states.items():
+        if state["Type"] == "Choice":
+            for part in range(1, len(holders_of(state))):
+                yield name, part
+            yield name, 0
+
+
+def with_choice_joined(draft: Draft, name: str, part: int) -> Draft | Reject | None:
+    """The states with a transition of a Choice, by which of its parts it is,
+    joined with the Choice it leads to, as take_in_choices says: turned where
+    turned_test gives a test for that, and with the second's ways out taken
+    in otherwise. Refused where a check finds that the second's tests cannot
+    be read there, and None where it leads to no Choice to take in."""
+    way = holders_of(draft.states[name])[part]
+    target = way[leads_by(way)]
+    assert isinstance(target, str)
+    second = draft.states[target]
+    if target == name or second["Type"] != "Choice" or NAMED in second:
+        return None
+    # A Choice that leads back to itself through Choices alone would be taken
+    # in again each time, as a loop unrolled without end, so it is taken in
+    # once into each Choice.
+    if (name, target) in draft.taken_in:
+        return None
+    read = read_as_values(second, assigns(way))
+    if isinstance(read, Reject):
+        return read
+    turned = turned_test(draft, name, part, [rule["Condition"] for rule in read[0]])
+    if turned is not None:
+        return with_last_rule_turned(draft, name, turned)
+    return with_choice_taken_in(draft, name, part, *read)
+
+
+def turned_test(
+    draft: Draft, name: str, part: int, later: list[object]
+) -> object | None:
+    """The opposite of the test of a Choice's last rule that leads to another
+    Choice, whose tests are later, where the exit is to be put before the
+    continuation: a last rule `a > 0` into another Choice, with an exit on
+    Default, becomes `a <= 0` to that exit and continues on Default. Taking
+    in that Default needs no copy of `a > 0` in every later rule. Same-path
+    bounds already collapse to one comparison. Assign, Output and rule
+    comments keep their own route. None for any other."""
+    first = draft.states[name]
+    rule = holders_of(first)[part]
+    exit_, target = first["Default"], rule.get("Next")
+    assert isinstance(exit_, str)
+    if (
+        part == 0
+        or part != len(holders_of(first)) - 1
+        or not rule.keys() <= {"Condition", "Next"}
+        or first.get("Assign")
+        or "Output" in first
+        or draft.states[exit_]["Type"] == "Choice"
+        or not isinstance(target, str)
+        or circles(draft.states, target)
+    ):
+        return None
+    condition = template_of(rule["Condition"])
+    if not (isinstance(condition, str) and condition.startswith("{%")):
+        return None
+    code = condition[2:-2].strip()
+    opposite = opposite_numeric_test(code)
+    if opposite is None or all(
+        stronger_numeric_test(code, template_code(test)) is not None for test in later
+    ):
+        return None
+    return composed(rule["Condition"], opposite, [])
+
+
+def with_last_rule_turned(draft: Draft, name: str, condition: object) -> Draft:
+    """The states with the last rule of a Choice testing condition, its Next
+    and the Choice's Default in each other's place."""
+    first = draft.states[name]
+    *_, rule = holders_of(first)
+    last = len(holders_of(first)) - 1
+
+    def turned(part: dict[str, object], i: int) -> dict[str, object]:
+        if i == last:
+            return {**part, "Condition": condition, "Next": first["Default"]}
+        return {**part, "Default": rule["Next"]} if i == 0 else part
+
+    passed = {
+        **draft.passed,
+        (name, last): draft.past(name, 0),
+        (name, 0): draft.past(name, last),
+    }
+    states = {**draft.states, name: each_part(first, turned)}
+    return replace(draft, states=states, passed=passed)
+
+
+def with_choice_taken_in(
+    draft: Draft,
+    name: str,
+    part: int,
+    later: list[dict[str, object]],
+    default: str,
+    own: dict[str, object],
+) -> Draft:
+    """The states with the rules, the Default and the own Assign of the Choice
+    a transition leads to, as read_as_values reads them there, in the place
+    of the transition."""
+    first = draft.states[name]
+    way = holders_of(first)[part]
+    target = way[leads_by(way)]
+    rules = first["Choices"]
+    assert isinstance(target, str) and isinstance(rules, list)
+    comment = draft.states[target].get("Comment")
+    values = assigns(way)
+    # Each way out describes the transition it takes the place of, whose
+    # Assign it takes, as merge_choices does.
+    if part:
+        described = joined_comments(way.get("Comment"), comment)
+    else:
+        described = way.get("Comment") if values else None
+    ways = [
+        commented_with({**rule, "Assign": then(values, assigns(rule))}, described)
+        for rule in later
+    ]
+    rest = commented_with(
+        {**way, leads_by(way): default, "Assign": then(values, own)},
+        comment,
+        after=True,
+    )
+    # Each way out went past what the transition it takes the place of went
+    # past, and what the second's own went past.
+    before = draft.past(name, part)
+    past = [draft.past(name, i) for i in range(1, len(rules) + 1)]
+    past_ways = [before | draft.past(target, i) for i in range(1, len(ways) + 1)]
+    past_rest = before | draft.past(target, 0)
+    if part:
+        test = way["Condition"]
+        tested = [
+            {**rule, "Condition": both(test, rule["Condition"], first_follows=True)}
+            for rule in ways
+        ]
+        whole = {**first, "Choices": [*rules[: part - 1], *tested, rest, *rules[part:]]}
+        past[part - 1 : part] = [*past_ways, past_rest]
+        past.insert(0, draft.past(name, 0))
+    else:
+        whole = {**rest, "Choices": [*rules, *ways]}
+        past = [past_rest, *past, *past_ways]
+
+    def written_part(holder: dict[str, object], _: int) -> dict[str, object]:
+        empty = not holder.get("Assign")
+        return {k: v for k, v in holder.items() if k != "Assign" or not empty}
+
+    circling = {(name, target)} if circles(draft.states, target) else set()
+    return replace(
+        draft,
+        states={**draft.states, name: each_part(whole, written_part)},
+        enclosing=narrow(draft.enclosing, draft.states, name, target),
+        passed={**draft.passed, **{(name, i): p for i, p in enumerate(past)}},
+        taken_in=draft.taken_in | circling,
+    )
 
 
 def then(first: dict[str, object], second: dict[str, object]) -> dict[str, object]:
@@ -5476,11 +5551,6 @@ def holders_of(state: dict[str, object]) -> list[dict[str, object]]:
     return [state, *others]
 
 
-def position(state: dict[str, object], holder: dict[str, object]) -> int:
-    """Which of the parts holders_of gives of a state holder is."""
-    return next(i for i, part in enumerate(holders_of(state)) if part is holder)
-
-
 def share_states(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """States that do the same and go the same way are one state, as a
     hand-writer ends every path that returns the same at one Succeed and runs
@@ -5613,7 +5683,7 @@ def with_pass_spread(
         ) -> dict[str, object]:
             if (owner, i) not in held:
                 return part
-            key = "Next" if "Next" in part else "Default"
+            key = leads_by(part)
             assigned_ = assign_before(part, key, held[owner, i])
             led = {**assigned_, key: gone["Next"]}
             return commented_with(led, gone.get("Comment"), after=True)
@@ -6157,14 +6227,14 @@ def optimize(definition: dict[str, object], scope: "Scope") -> dict[str, object]
     draft = Draft(start, states, scope.enclosing)
     passes: list[Pass] = [
         fold_constants,
-        in_place(thread_choices, "enclosing"),
+        thread_choices,
         drop_dead_assignments,
-        in_place(fold_into_catching_tasks, "enclosing"),
+        fold_into_catching_tasks,
         fold_start,
         spread_passes,
-        in_place(thread_choices, "enclosing", "rounds"),
+        thread_first_rounds,
         merge_choices,
-        in_place(take_in_choices, "enclosing", "rounds"),
+        take_in_choices,
         share_states,
         return_in_place_of_passes,
         end_before_returns,

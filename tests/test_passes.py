@@ -17,12 +17,14 @@ from sfnx.compiler import (
     Draft,
     Pass,
     Refusal,
-    Rounds,
+    Way,
     assign_before,
     assigned,
+    assigned_on_the_way,
     assigns,
     both,
     changed_states,
+    choice_ways,
     circles,
     commented,
     commented_with,
@@ -39,26 +41,27 @@ from sfnx.compiler import (
     from_asl,
     grouped,
     holders_of,
-    in_place,
     joined_comments,
     json_literal,
     known_values,
     leading,
+    leads_by,
     leaves,
     links,
     live_reads,
     loose_expressions,
     merge_choices,
-    own_assign,
-    position,
     put_in_place,
     reached,
     reached_without,
+    read_as_values,
+    read_in_the_call,
     read_through,
     redirect,
     return_in_place_of_passes,
     same,
     same_states,
+    scope_states,
     share_states,
     shared_comment,
     snapshot,
@@ -70,18 +73,28 @@ from sfnx.compiler import (
     template_code,
     then,
     thread_choices,
+    thread_first_rounds,
+    turned_test,
     unreachable,
+    variables_read,
+    way_past_choices,
     ways_out,
+    with_choice_joined,
+    with_choice_taken_in,
     with_default_merged,
+    with_last_rule_turned,
+    with_next_folded,
     with_pass_spread,
+    with_way,
     without_dead,
     without_pass,
+    without_unreachable,
     written_sum,
     written_test,
     written_value,
 )
 from sfnx.expressions import ADD, Expr, expression
-from sfnx.legality import expressions_in
+from sfnx.legality import Reject, expressions_in
 from sfnx.locations import PREFIX
 from sfnx.syntax import names_read
 from tests.machines import INPUT, Picks, drafted, graphs, machine
@@ -105,27 +118,30 @@ def does(definition: dict) -> list[tuple[object, ...]]:
     return found
 
 
-def decide_start(definition: dict[str, object]) -> None:
+def decide_start(draft: Draft) -> tuple[Draft, list[Refusal]]:
     """The start decided, as thread_choices goes on from it."""
-    definition.update(start_decided(definition) or {})
+    found = start_decided(draft.definition()) or draft.definition()
+    start = found["StartAt"]
+    assert isinstance(start, str)
+    return replace(draft, start=start, states=scope_states(found)), []
 
 
 PASSES: list[Pass] = [
     fold_constants,
-    in_place(thread_choices, "enclosing"),
-    in_place(thread_choices, "enclosing", "rounds"),
+    thread_choices,
+    thread_first_rounds,
     drop_dead_assignments,
-    in_place(fold_into_catching_tasks, "enclosing"),
+    fold_into_catching_tasks,
     fold_start,
     spread_passes,
     merge_choices,
-    in_place(take_in_choices, "enclosing", "rounds"),
+    take_in_choices,
     share_states,
     return_in_place_of_passes,
     end_before_returns,
-    in_place(decide_start),
+    decide_start,
 ]
-NAMED = ["fold_constants", "thread_choices", "thread_choices_in_rounds"]
+NAMED = ["fold_constants", "thread_choices", "thread_first_rounds"]
 NAMED += ["drop_dead_assignments", "fold_into_catching_tasks", "fold_start"]
 NAMED += ["spread_passes", "merge_choices", "take_in_choices", "share_states"]
 NAMED += ["return_in_place_of_passes", "end_before_returns", "decide_start"]
@@ -790,10 +806,8 @@ def test_a_choice_taken_in_goes_where_the_two_went():
         if "yes" not in (*ways, again):
             del states["yes"]
         definition = {"QueryLanguage": "JSONata", "StartAt": "test", "States": states}
-        read = from_asl(definition)
-        assert isinstance(read, dict)
-        take_in_choices(read, Rounds(), dict.fromkeys(read["States"], ()))
-        after = emitted(read)
+        joined, _ = take_in_choices(drafted(from_asl(definition)))
+        after = emitted({**definition, **joined.definition()})
         assert isinstance(after, dict)
         for given in inputs:
             # One that turns in the second Choice for good is not run.
@@ -831,25 +845,10 @@ def test_a_change_is_made_to_each_part_of_a_state():
         assert each_part(state, lambda part, _: part) == state
 
 
-def test_an_assign_of_its_own_can_be_written_into():
-    for _, state in machine_states(range(60)):
-        before = copy.deepcopy(state)
-        found = own_assign(state, 0)
-        assert found == state
-        found.setdefault("Assign", {})["new"] = 1
-        assert state == before
-
-
-def test_a_part_is_found_where_the_holders_have_it():
-    for _, state in machine_states(range(60)):
-        for i, holder in enumerate(holders_of(state)):
-            assert position(state, holder) == i
-
-
 def test_a_transition_went_past_nothing_that_is_not_noted():
-    rounds = Rounds({("a", 1): frozenset({"b"})})
+    draft = Draft("a", {}, passed={("a", 1): frozenset({"b"})})
     for name, i in itertools.product("ab", range(3)):
-        assert rounds.at(name, i) == ({"b"} if (name, i) == ("a", 1) else set())
+        assert draft.past(name, i) == ({"b"} if (name, i) == ("a", 1) else set())
 
 
 def test_a_draft_is_written_out_as_its_start_and_its_states():
@@ -857,29 +856,6 @@ def test_a_draft_is_written_out_as_its_start_and_its_states():
         read = machine(seed)
         found = drafted(read).definition()
         assert found == {"StartAt": read["StartAt"], "States": read["States"]}
-
-
-def test_a_step_in_place_leaves_what_it_is_given():
-    def scribble(definition: dict, rounds: Rounds, enclosing: dict) -> None:
-        """Write into all a pass may write into."""
-        for state in definition["States"].values():
-            for part in holders_of(state):
-                part.setdefault("Assign", {})["new"] = 1
-        definition["States"]["added"] = {"Type": "Succeed"}
-        definition["StartAt"] = "added"
-        rounds.passed["added", 0] = frozenset({"a"})
-        rounds.taken_in.add(("a", "b"))
-        enclosing["added"] = ()
-
-    for seed in range(60):
-        given = drafted(machine(seed))
-        before = copy.deepcopy(given)
-        found, refusals = in_place(scribble, "rounds", "enclosing")(given)
-        assert given == before and refusals == []
-        assert found.start == "added" and "added" in found.states
-        assert found.enclosing == {**given.enclosing, "added": ()}
-        assert found.passed == {("added", 0): {"a"}}
-        assert found.taken_in == {("a", "b")}
 
 
 def machine_states(seeds: Iterable[int]) -> Iterator[tuple[str, dict]]:
@@ -1052,3 +1028,272 @@ def test_a_return_that_reads_its_state_is_not_moved():
         assert isinstance(read, dict)
         found = ended_as_returned({"Type": kind, "Next": "end"}, read)
         assert isinstance(found, Refusal)
+
+
+def after_move(definition: dict, draft: Draft) -> dict:
+    """The definition with the states of the draft, those left alone gone."""
+    left = without_unreachable(draft)
+    after = emitted({**definition, **left.definition()})
+    assert isinstance(after, dict)
+    return after
+
+
+def test_a_state_folded_into_the_call_before_it_does_the_same():
+    folded = 0
+    for seed in range(400):
+        definition = machine(seed)
+        draft = drafted(from_asl(definition))
+        led = leading(draft.states)
+        for name, state in draft.states.items():
+            moved = read_in_the_call(draft, name, led)
+            if not isinstance(moved, dict):
+                continue
+            folded += 1
+            assert state["Type"] == "Task" and "Catch" in state
+            found = with_next_folded(draft, name, moved)
+            assert does(after_move(definition, found)) == does(definition)
+    assert folded > 5
+
+
+def test_a_state_a_catch_does_not_hold_is_not_folded_into_the_call():
+    clauses: list[list] = [[], []]
+    for error, retried, same_try, value in itertools.product(
+        ["States.ALL", "Declined"], [False, True], [False, True], [1, "{% $b.c %}"]
+    ):
+        task = {
+            "Type": "Task",
+            "Catch": [{"ErrorEquals": [error], "Next": "caught"}],
+            "Next": "pass",
+        }
+        if retried:
+            task["Retry"] = [{"ErrorEquals": ["States.ALL"]}]
+        states = {
+            "task": task,
+            "pass": {"Type": "Pass", "Assign": {"a": value}, "Next": "end"},
+            "caught": {"Type": "Succeed"},
+            "end": {"Type": "Succeed"},
+        }
+        draft = replace(
+            drafted(from_asl({"StartAt": "task", "States": states})),
+            enclosing={
+                "task": (clauses[0],),
+                "pass": (clauses[0 if same_try else 1],),
+            },
+        )
+        found = read_in_the_call(draft, "task", leading(draft.states))
+        escapes = value != 1 and error == "States.ALL" and not same_try
+        assert isinstance(found, Reject) == (escapes or retried)
+
+
+def test_a_transition_past_the_choices_it_decides_does_the_same():
+    past = 0
+    for seed, first_rounds in itertools.product(range(300), [False, True]):
+        definition = machine(seed)
+        draft = drafted(from_asl(definition))
+        arriving = known_values(draft.definition())
+        for name, state in draft.states.items():
+            parts = [*holders_of(state)[1:], state]
+            for holder, key, known in exits(state, arriving[name]):
+                i = (parts.index(holder) + 1) % len(parts)
+                way, _ = way_past_choices(draft, name, i, known, first_rounds)
+                found = with_way(draft, name, i, way)
+                if way.target == holder[key] and not way.taken:
+                    assert found.states == draft.states
+                    continue
+                past += 1
+                assert holders_of(found.states[name])[i][key] == way.target
+                assert does(after_move(definition, found)) == does(definition)
+                # A first round is taken once, and noted only then.
+                assert first_rounds or not found.passed
+                again, _ = way_past_choices(found, name, i, known, first_rounds)
+                if way.target == holder[key]:
+                    assert not again.taken
+    assert past > 20
+
+
+def test_what_a_rule_assigns_is_assigned_on_the_way_as_it_would_be():
+    values: list[object] = [1, "{% $x + 1 %}", "{% $y %}", "{% $states.input.x %}"]
+    task = {"Type": "Task", "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "c"}]}
+    for value, own, owner, once in itertools.product(
+        values, [{}, {"x": 5}, {"x": "{% $z %}"}], [None, task], [False, True]
+    ):
+        assign, current = from_asl({"a": value}), from_asl(own)
+        assert isinstance(assign, dict) and isinstance(current, dict)
+        found = assigned_on_the_way(owner, current, assign, once)
+        if "states" in str(value) or (owner and value != 1):
+            assert isinstance(found, Refusal)
+        elif "$x" in str(value) and own:
+            assert isinstance(found, dict) == once
+        else:
+            assert found is assign
+        if isinstance(found, dict):
+            before = {"x": 2, "y": 3, "z": 4}
+            then_ = {**before, **testing.value(own, before, {})}
+            assert testing.value(emitted(found), before, {}) == testing.value(
+                {"a": value}, then_, {}
+            )
+
+
+def test_a_way_is_written_into_its_transition_alone():
+    way = Way("end0", {"a": 9}, ("s0",), "why", frozenset({"s0"}))
+    for seed in range(60):
+        draft = drafted(machine(seed))
+        for name, state in draft.states.items():
+            for i, holder in enumerate(holders_of(state)):
+                if leads_by(holder) not in holder:
+                    continue
+                found = with_way(draft, name, i, way)
+                assert found.passed == {(name, i): {"s0"}}
+                parts = holders_of(found.states[name])
+                assert parts[i][leads_by(holder)] == "end0"
+                assert assigns(parts[i]) == {**assigns(holder), "a": 9}
+                assert parts[i]["Comment"] == "why"
+                for j, old in enumerate(holders_of(state)):
+                    assert j in (0, i) or parts[j] == old
+
+
+def test_a_part_leads_on_by_the_key_it_has():
+    assert leads_by({"Next": "x"}) == "Next"
+    assert leads_by({"Choices": [], "Default": "x"}) == "Default"
+
+
+def test_the_variables_read_are_those_of_every_expression():
+    parts = {"$a": {"a"}, "$b + $c": {"b", "c"}, "1": set()}
+    for one, other in itertools.product(parts, repeat=2):
+        node = {"k": f"{{% {one} %}}", "l": [f"{{% {other} %}}", "$d"]}
+        assert variables_read(node) == parts[one] | parts[other]
+
+
+def test_the_states_left_are_those_a_path_leads_to():
+    for states in graphs():
+        for start in states:
+            found = without_unreachable(Draft(start, states))
+            assert found.start == start
+            assert found.states.keys() == walks(states, start)
+
+
+def test_each_transition_of_each_choice_is_a_way_once():
+    for seed in range(60):
+        states = drafted(machine(seed)).states
+        found = list(choice_ways(states))
+        assert len(set(found)) == len(found)
+        assert {
+            holders_of(states[name])[i][leads_by(holders_of(states[name])[i])]
+            for name, i in found
+        } == {
+            target
+            for state in states.values()
+            if state["Type"] == "Choice"
+            for _, _, target in links(state)
+        }
+
+
+def test_a_choice_joined_with_the_next_does_what_the_two_did():
+    joined = taken_in = 0
+    for seed in range(300):
+        definition = machine(seed)
+        draft = drafted(from_asl(definition))
+        for name, i in choice_ways(draft.states):
+            found = with_choice_joined(draft, name, i)
+            if not isinstance(found, Draft):
+                continue
+            joined += 1
+            assert does(after_move(definition, found)) == does(definition)
+            # Taking the second in, as for a transition that is not turned.
+            way = holders_of(draft.states[name])[i]
+            target = way[leads_by(way)]
+            assert isinstance(target, str)
+            read = read_as_values(draft.states[target], assigns(way))
+            assert not isinstance(read, Reject)
+            whole = with_choice_taken_in(draft, name, i, *read)
+            taken_in += 1
+            assert does(after_move(definition, whole)) == does(definition)
+            size = len(holders_of(draft.states[name])) + len(read[0])
+            assert len(holders_of(whole.states[name])) == size
+    assert joined > 20 and taken_in > 20
+
+
+def test_what_the_two_went_past_is_what_each_way_out_did():
+    states: dict[str, dict[str, object]] = {
+        "one": {
+            "Type": "Choice",
+            "Choices": [
+                {"Condition": "{% $a %}", "Next": "end"},
+                {"Condition": "{% $b %}", "Next": "two"},
+                {"Condition": "{% $c %}", "Next": "end"},
+            ],
+            "Default": "two",
+        },
+        "two": {
+            "Type": "Choice",
+            "Choices": [{"Condition": "{% $d %}", "Next": "end"}],
+            "Default": "end",
+        },
+        "end": {"Type": "Succeed"},
+    }
+    passed = {(n, i): frozenset({f"{n}{i}"}) for n in ["one", "two"] for i in range(4)}
+    draft = replace(
+        drafted(from_asl({"StartAt": "one", "States": states})), passed=passed
+    )
+    expected = {
+        2: [{"one0"}, {"one1"}, {"one2", "two1"}, {"one2", "two0"}, {"one3"}],
+        0: [{"one0", "two0"}, {"one1"}, {"one2"}, {"one3"}, {"one0", "two1"}],
+    }
+    for i, sets in expected.items():
+        found = with_choice_joined(draft, "one", i)
+        assert isinstance(found, Draft)
+        assert [found.past("one", j) for j in range(5)] == sets
+
+
+def turning(rule: dict[str, object], first: dict[str, object], inner: str) -> dict:
+    x = f"{INPUT}.n"
+    return {
+        "QueryLanguage": "JSONata",
+        "StartAt": "one",
+        "States": {
+            "one": {
+                "Type": "Choice",
+                "Choices": [{"Condition": f"{{% {x} > 1 %}}", **rule, "Next": "two"}],
+                **first,
+                "Default": "no",
+            },
+            "two": {
+                "Type": "Choice",
+                "Choices": [{"Condition": f"{{% {inner} %}}", "Next": "yes"}],
+                "Default": "maybe",
+            },
+            **{n: {"Type": "Succeed", "Output": n} for n in ["yes", "no", "maybe"]},
+        },
+    }
+
+
+def test_a_last_rule_is_turned_where_its_exit_can_go_first():
+    x = f"{INPUT}.n"
+    for rule, first, inner in itertools.product(
+        [{}, {"Comment": "why"}, {"Assign": {"a": 1}}],
+        [{}, {"Assign": {"b": 1}}],
+        [f"{x} > 2", f"{x} != 2"],
+    ):
+        definition = turning(rule, first, inner)
+        draft = drafted(from_asl(definition))
+        later = [f"{{% {inner} %}}"]
+        assert turned_test(draft, "one", 0, later) is None
+        found = turned_test(draft, "one", 1, later)
+        # A bound on the same path is one comparison with the first already.
+        turns = not rule and not first and "!=" in inner
+        assert (found is not None) == turns
+        if found is not None:
+            for n in range(4):
+                states = {"context": {"Execution": {"Input": {"n": n}}}}
+                assert testing.value(emitted(found), {}, states) is (n <= 1)
+
+
+def test_a_turned_rule_does_the_same():
+    definition = turning({}, {}, f"{INPUT}.n != 2")
+    draft = replace(
+        drafted(from_asl(definition)),
+        passed={("one", 0): frozenset({"x"}), ("one", 1): frozenset({"y"})},
+    )
+    found = with_last_rule_turned(draft, "one", f"{{% {INPUT}.n <= 1 %}}")
+    assert does(after_move(definition, found)) == does(definition)
+    assert (found.past("one", 0), found.past("one", 1)) == ({"y"}, {"x"})
