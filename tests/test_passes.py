@@ -116,7 +116,7 @@ PASSES: list[Pass] = [
     in_place(thread_choices, "enclosing", "rounds"),
     drop_dead_assignments,
     in_place(fold_into_catching_tasks, "enclosing"),
-    in_place(fold_start, "enclosing"),
+    fold_start,
     spread_passes,
     merge_choices,
     in_place(take_in_choices, "enclosing", "rounds"),
