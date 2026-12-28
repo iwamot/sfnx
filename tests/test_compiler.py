@@ -40,6 +40,7 @@ from sfnx.compiler import (
     composed,
     conditional_assignment,
     defined_functions,
+    definitions,
     each_expression,
     each_scope,
     emitted,
@@ -481,6 +482,37 @@ def test_a_function_is_only_a_return_past_its_docstring():
             )
     for line in ["return", "pass", "x = 1", "'text'"]:
         assert only_return(function(f"def f():\n    {line}\n")) is None
+
+
+def test_a_loop_compiled_again_for_wider_types_keeps_the_names_written():
+    """acc is only null before the loop. A body that assigns it another type is
+    compiled again, and so is one that fails with acc as null."""
+    loops = {
+        "for i in range(3)": "i",
+        "for x in xs": "x",
+        "for i, x in enumerate(xs)": "x",
+        "while xs[0] > 0": "xs[0]",
+    }
+    bodies = ["None", "{0}", "{0} if acc is None else acc + {0}"]
+    for (loop, value), body, first, own, inside, optimizing in itertools.product(
+        loops.items(), bodies, *[[True, False]] * 4
+    ):
+        lines = [
+            "from sfnx import state_machine",
+            "@state_machine",
+            "def main(input):",
+            '    xs: list[int] = input["xs"]',
+            "    acc = None" + "  # state: Init" * first,
+            f"    {loop}:" + "  # state: Loop" * own,
+            f"        b = {value}" + "  # state: Body" * inside,
+            f"        acc = {body.format(value)}",
+            "    return acc",
+        ]
+        source = "\n".join(lines)
+        definition = definitions(source, "app.py", False, optimizing)["main"]
+        names = {"Init": first, "Loop": own, "Body": inside}
+        written = {name for name, on in names.items() if on}
+        assert scope_states(definition).keys() & names.keys() == written
 
 
 def test_renamed_statements_do_the_same_under_the_new_names():
