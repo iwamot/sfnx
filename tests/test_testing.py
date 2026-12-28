@@ -1,6 +1,7 @@
 """What each function of sfnx.testing gives, against Python's own reading of
 the same text and numbers, and against what Step Functions gave (measured)."""
 
+import ast
 import base64
 import copy
 import hashlib
@@ -1422,3 +1423,272 @@ def test_a_state_is_in_its_own_language_or_the_definition_s():
     ]:
         with pytest.raises(testing.Unsupported, match="e: the state is in JSONPath"):
             testing.check({"StartAt": "e", "States": {"e": end}})
+
+
+def test_a_run_is_shown_with_what_it_did_and_how_it_ended():
+    call = testing.Call("t", LAMBDA, {"FunctionName": "f"})
+    for names, calls in itertools.product([(), ("a", "b")], [(), (call,)]):
+        for value in [*SCALARS, *NESTED]:
+            shown = repr(testing.Execution(names, calls, value))
+            known = {"Execution": testing.Execution, "Call": testing.Call}
+            again = Reader(known).visit(ast.parse(shown, mode="eval").body)
+            assert isinstance(again, testing.Execution)
+            assert (again.states, again.calls, again.output) == (names, calls, value)
+        failed = testing.Execution(names, calls, failure=testing.Failure("E", "why"))
+        shown = repr(failed)
+        assert repr(names) in shown and repr(calls) in shown
+        assert "error='E', cause='why'" in shown and "output" not in shown
+
+
+class Reader(ast.NodeVisitor):
+    """What a repr of calls and of literals stands for."""
+
+    def __init__(self, known: dict[str, Callable[..., object]]) -> None:
+        self.known = known
+
+    def visit_Call(self, node: ast.Call) -> object:
+        assert isinstance(node.func, ast.Name) and not node.args
+        given = {str(k.arg): self.visit(k.value) for k in node.keywords}
+        return self.known[node.func.id](**given)
+
+    def visit_Tuple(self, node: ast.Tuple) -> object:
+        return tuple(self.visit(item) for item in node.elts)
+
+    def generic_visit(self, node: ast.AST) -> object:
+        assert isinstance(node, ast.expr)
+        return ast.literal_eval(node)
+
+
+def test_a_mismatch_names_the_function_and_the_place_of_the_argument():
+    for name, position in itertools.product(["string", "hash"], [1, 2, 3]):
+        said = str(testing.mismatch(name, position))
+        assert "T0410" in said
+        assert f'Argument {position} of function "{name}"' in said
+
+
+def test_the_first_argument_past_the_last_place_is_refused():
+    for args, count in itertools.product([(), (1,), (None, 2), (1, 2, 3)], range(4)):
+        if len(args) <= count:
+            testing.at_most("f", args, count)
+        else:
+            said = rejects(testing.at_most, "f", args, count)
+            assert f"Argument {count + 1} of" in said
+
+
+def test_a_function_of_one_text_takes_a_string_or_nothing():
+    assert testing.text_argument("f", ()) is None
+    for value in [*SCALARS, *NESTED, NULL]:
+        if value is None or isinstance(value, str):
+            assert testing.text_argument("f", (value,)) == value
+        else:
+            assert "Argument 1 of" in rejects(testing.text_argument, "f", (value,))
+        assert "Argument 2 of" in rejects(testing.text_argument, "f", ("a", value))
+
+
+# How many arguments each function JSONata has takes, by its documentation.
+TAKES = {
+    **dict.fromkeys(["decodeUrlComponent", "base64decode", "number"], 1),
+    **dict.fromkeys(["abs", "ceil", "floor", "sqrt"], 1),
+    **dict.fromkeys(["count", "reverse", "shuffle"], 1),
+    **dict.fromkeys(["string", "toMillis", "round", "power", "formatBase"], 2),
+    **dict.fromkeys(["formatInteger", "parseInteger", "join", "sift"], 2),
+    **dict.fromkeys(["single", "sort", "map", "filter"], 2),
+    **dict.fromkeys(["fromMillis", "formatNumber", "reduce"], 3),
+}
+
+
+@pytest.mark.parametrize(
+    "names, build",
+    [
+        (testing.DIFFERING, lambda name: testing.Replaced(name, len)),
+        ([*testing.NO_NULL, *testing.NULL_AS_ITEM], testing.NullRead),
+        (testing.CASTS, testing.Cast),
+    ],
+    ids=["Replaced", "NullRead", "Cast"],
+)
+def test_a_function_in_the_place_of_a_built_in_takes_as_many_arguments(names, build):
+    for name in names:
+        if name != "zip":  # It takes any number.
+            assert build(name).get_number_of_args() == TAKES[name], name
+
+
+def test_a_replaced_function_is_given_the_arguments_as_they_are_written():
+    """It checks them itself, those the built-in's signature refuses too."""
+    for name in testing.DIFFERING:
+        function = testing.Replaced(name, len)
+        for args in [[], [NULL], [None], [[], {}, 1, "a"]]:
+            given = list(args)
+            assert function.validate(args, "context") is args
+            assert args == given
+
+
+def test_null_is_read_before_a_signature_takes_it_for_undefined():
+    numbers = ["abs", "ceil", "floor", "sqrt"]
+    for name in numbers:
+        function = testing.NullRead(name)
+        assert function.validate([4], 9) == [4]
+        # A first argument left out is the context.
+        assert function.validate([], 9) == [9]
+        said = rejects(function.validate, [NULL], 9)
+        assert f'Argument 1 of function "{name}"' in said
+        rejects(function.validate, ["a"], 9)
+    for name in ["count", "reverse", "shuffle", "zip"]:
+        function = testing.NullRead(name)
+        assert function.validate([NULL], 9) == [[NULL]]
+        for items in [[], [1, "a"], [NULL]]:
+            assert function.validate([items], 9) == [items]
+
+
+def test_the_members_of_json_are_enclosed_as_python_indents_them():
+    for start, end, size in itertools.product("[{", "]}", range(4)):
+        if (start, end) not in {("[", "]"), ("{", "}")}:
+            continue
+        value: object = list(range(size))
+        members = [str(i) for i in range(size)]
+        if start == "{":
+            value = {str(i): i for i in range(size)}
+            members = [f'"{i}": {i}' for i in range(size)]
+        flat = testing.enclosed(start, members, end, None)
+        assert json.loads(flat) == value and "\n" not in flat
+        for depth in range(3):
+            # The same value, as deep as depth says, in arrays around it.
+            held, around = value, testing.enclosed(start, members, end, depth)
+            for level in reversed(range(depth)):
+                held, around = [held], testing.enclosed("[", [around], "]", level)
+            assert around == json.dumps(held, indent=2)
+
+
+def test_a_succeed_or_a_fail_with_nothing_to_evaluate_is_in_either_language():
+    plain = {"Comment": "c", "Error": "E", "Cause": "why", "QueryLanguage": "JSONPath"}
+    read = {"Output": 1, "OutputPath": "$.a", "CausePath": "$.a", "Cause": "{% 'a' %}"}
+    read |= {"Error": "{% 'a' %}", "InputPath": "$"}
+    for kind in testing.FIELDS:
+        for size in range(len(plain) + 1):
+            for keys in combinations(plain, size):
+                state = {"Type": kind, **{key: plain[key] for key in keys}}
+                same = kind in {"Succeed", "Fail"}
+                assert testing.either_language(state) == same
+                for key, value in read.items():
+                    assert not testing.either_language({**state, key: value})
+
+
+def test_a_language_is_the_state_s_own_before_the_definition_s():
+    for own, whole in itertools.product([None, "JSONata", "JSONPath"], repeat=2):
+        if whole is None:
+            continue
+        state = {"Type": "Pass"} if own is None else {"QueryLanguage": own}
+        if (own or whole) == "JSONata":
+            testing.check_language("s", state, whole)
+            continue
+        with pytest.raises(testing.Unsupported, match="^s: .*JSONPath"):
+            testing.check_language("s", state, whole)
+
+
+def test_the_states_of_every_machine_are_checked_for_what_is_not_run():
+    for definition, message in UNSUPPORTED:
+        language = definition.get("QueryLanguage", "JSONPath")
+        if message.startswith("the definition"):
+            testing.check_states(definition, language)
+            continue
+        with pytest.raises(testing.Unsupported, match=message):
+            testing.check_states(definition, language)
+    for definition, shape in itertools.product(ACCEPTED, ["alone", "branch", "map"]):
+        held = definition if shape == "alone" else inside(definition, shape)
+        testing.check_states(held, "JSONata")
+        kinds = {state["Type"] for _, state in testing.every_state(held)}
+        if kinds & {"Task", "Pass", "Choice", "Parallel", "Map"}:
+            with pytest.raises(testing.Unsupported, match="is in JSONPath"):
+                testing.check_states(held, "JSONPath")
+
+
+def test_a_name_and_a_label_are_used_once_in_the_whole_definition():
+    names = itertools.product("ab", "bc", "bcd")
+    for (one, other, deep), first, second in itertools.product(names, "LM", "LN"):
+        definition = states(
+            one,
+            **{one: {**labelled(first, other), "Next": "last"}},
+            last=ends(labelled(second, deep)),
+        )
+        given = copy.deepcopy(definition)
+        repeated = one == other or deep in {one, other}
+        if not repeated and first != second:
+            testing.check_whole(definition)
+        else:
+            with pytest.raises(testing.InvalidDefinition) as raised:
+                testing.check_whole(definition)
+            said = str(raised.value)
+            assert (repeated and said.endswith(": another state has this name")) or (
+                first == second and said == f"last: another Map has the Label {first}"
+            )
+        assert definition == given
+
+
+def test_one_state_that_ends_anywhere_ends_a_definition():
+    endings = [DONE, {"Type": "Fail"}, ends(PASS), pass_to("x")]
+    for end, shape in itertools.product(endings, ["alone", "branch", "processor"]):
+        held: dict[str, object] = {"StartAt": "x", "States": {"x": end}}
+        if shape == "branch":
+            held = states("p", p={"Type": "Parallel", "Branches": [held], "Next": "p"})
+        elif shape == "processor":
+            held = states("m", m={"Type": "Map", "ItemProcessor": held, "Next": "m"})
+        if end is endings[-1]:
+            with pytest.raises(testing.InvalidDefinition, match="no state ends"):
+                testing.check_whole(held)
+        else:
+            testing.check_whole(held)
+
+
+def test_a_variable_assigned_on_the_way_in_is_assigned_nowhere_in_a_machine():
+    rule = {"Next": "s", "Assign": {"x": 1}}
+    machines = [
+        states("a", a=assigns_x("s"), s=DONE),
+        states("c", c=choice(rule, "s"), s=DONE),
+        caught(Assign={"x": 1}),
+        states("p", p=ends(fan())),
+    ]
+    for definition in machines:
+        for outer in [frozenset(), frozenset({"y"})]:
+            testing.check_valid(definition, outer)
+        for outer in [frozenset({"x"}), frozenset({"x", "y"})]:
+            with pytest.raises(testing.InvalidDefinition, match="x is assigned on"):
+                testing.check_valid(definition, outer)
+
+
+def test_a_machine_is_valid_apart_from_what_only_the_whole_shows():
+    whole = ["no state ends", "another state", "another Map"]
+    for definition, message in REJECTED:
+        if any(said in message for said in whole):
+            testing.check_valid(definition, frozenset())
+            continue
+        with pytest.raises(testing.InvalidDefinition, match=message):
+            testing.check_valid(definition, frozenset())
+    for definition in ACCEPTED:
+        testing.check_valid(definition, frozenset())
+
+
+def test_an_expression_reads_only_the_fields_allowed_wherever_it_is():
+    fields = ["input", "context", "result"]
+    around = [
+        lambda value: value,
+        lambda value: ["a", value],
+        lambda value: {"k": {"l": [value]}},
+    ]
+    for size in range(3):
+        for read, wrap in itertools.product(combinations(fields, size), around):
+            code = " & ".join(f"$states.{name}.a" for name in read) or "1"
+            template = wrap("{% " + code + " %}")
+            for allowed in map(frozenset, [[], ["input"], ["input", "result"], fields]):
+                if set(read) <= allowed:
+                    testing.check_expressions("s.Output", template, allowed)
+                    continue
+                with pytest.raises(testing.InvalidDefinition) as raised:
+                    testing.check_expressions("s.Output", template, allowed)
+                named = re.fullmatch(
+                    r"s\.Output: \$states has no (\w+) here", str(raised.value)
+                )
+                assert named is not None and named.group(1) in set(read) - allowed
+            broken = wrap("{% (" + code + " %}")
+            with pytest.raises(testing.InvalidDefinition, match="does not parse"):
+                testing.check_expressions("s.Output", broken, frozenset(fields))
+            # Text without the signs is no expression.
+            testing.check_expressions("s.Output", wrap(code + " ("), frozenset())
