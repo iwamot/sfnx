@@ -7,6 +7,7 @@ import functools
 import itertools
 import operator
 import re
+import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
@@ -893,6 +894,8 @@ def test_an_import_that_is_missing_is_one_that_python_reads_the_function_with():
         assert isinstance(node, ast.Attribute)
         with pytest.raises(CompileError, match="is not imported; write ") as raised:
             translator().check_module_import(node)
+        if spelling == "itertools.batched" and sys.version_info < (3, 12):
+            continue  # Python has it from 3.12.
         scope: dict[str, object] = {}
         exec(raised.value.message.partition("; write ")[2], scope)
         # timedelta is imported by its own name, without its module.
