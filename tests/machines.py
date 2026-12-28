@@ -3,6 +3,8 @@
 import itertools
 from collections.abc import Iterator, Sequence
 
+from sfnx.compiler import Draft
+
 LAMBDA = "arn:aws:states:::lambda:invoke"
 INPUT = "$states.context.Execution.Input"
 NAMES = ["a", "b", "c"]
@@ -136,3 +138,10 @@ def graphs() -> Iterator[dict[str, dict[str, object]]]:
             }
             for i, name in enumerate(names)
         }
+
+
+def drafted(definition: object) -> Draft:
+    """A definition as the passes take it, with no state in a try."""
+    assert isinstance(definition, dict)
+    states = definition["States"]
+    return Draft(definition["StartAt"], states, dict.fromkeys(states, ()))

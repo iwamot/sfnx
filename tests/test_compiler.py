@@ -9,6 +9,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from dataclasses import replace
 
 import pytest
 
@@ -17,6 +18,7 @@ from sfnx.compiler import (
     INITIAL,
     STATE_CALLS,
     UNKNOWN,
+    Draft,
     Handler,
     Reaching,
     after,
@@ -45,6 +47,7 @@ from sfnx.compiler import (
     flags,
     from_asl,
     global_names,
+    in_place,
     in_place_of,
     is_machine,
     is_range,
@@ -73,7 +76,6 @@ from sfnx.compiler import (
     read_after_a_call,
     read_as_values,
     read_assigned,
-    read_both,
     read_into_transition,
     reads_at_start,
     refused,
@@ -98,7 +100,7 @@ from sfnx.expressions import Expr, expression, literal
 from sfnx.jsontypes import NUMBER, STRING, of
 from sfnx.legality import BLANKET, PROOF, Reject, expressions_in
 from sfnx.module import module
-from tests.machines import INPUT, machine
+from tests.machines import INPUT, drafted, machine
 
 
 def parsed(code: str) -> ast.expr:
@@ -597,14 +599,15 @@ def test_a_state_stays_in_the_tries_it_shares_with_what_it_takes():
                 "into": tuple(CLAUSES[i] for i in one),
                 "source": tuple(CLAUSES[i] for i in other),
             }
-            narrow(enclosing, {"into": {"Type": kind}}, "into", "source")
+            before = dict(enclosing)
+            found = narrow(enclosing, {"into": {"Type": kind}}, "into", "source")
+            assert enclosing == before
             shared = 0
             while one[: shared + 1] == other[: shared + 1] and shared < len(one):
                 shared += 1
             expected = one if kind in {"Task", "Map"} else one[:shared]
-            assert same_tries(enclosing["into"], tuple(CLAUSES[i] for i in expected))
-            assert len(enclosing["source"]) == len(other)
-    narrow(None, {"into": {"Type": "Pass"}}, "into", "source")
+            assert same_tries(found["into"], tuple(CLAUSES[i] for i in expected))
+            assert same_tries(found["source"], enclosing["source"])
 
 
 CATCHERS = [
@@ -763,10 +766,13 @@ def test_two_values_of_one_field_read_what_both_read():
         assert both_reads(mine, 1) is mine
         assert both_reads(1, theirs) == 1
         state = {"Assign": {"x": mine, "y": [1, mine]}, "Next": "n"}
-        read_both(state, {"Assign": {"x": theirs, "y": [1, theirs]}, "Next": "n"})
-        assign = state["Assign"]
-        assert isinstance(assign, dict)
-        assert assign["x"].reads == assign["y"][1].reads == one | other
+        before = copy.deepcopy(state)
+        whole = both_reads(
+            state, {"Assign": {"x": theirs, "y": [1, theirs]}, "Next": "n"}
+        )
+        both_ = replace(mine, reads=one | other)
+        assert whole == {"Assign": {"x": both_, "y": [1, both_]}, "Next": "n"}
+        assert state == before
 
 
 # One Assign after another, as (values, what then reads them).
@@ -1366,27 +1372,24 @@ def test_a_checked_round_names_the_pass_that_misreads():
     for passes in itertools.product([nothing, join_the_task], repeat=1):
         for before, behind in itertools.product(range(2), repeat=2):
             line = [nothing] * before + list(passes) + [nothing] * behind
-            definition = joining(1, "{% $a %}")
-            moves = [(move, ()) for move in line]
+            draft = drafted(joining(1, "{% $a %}"))
+            moves = [in_place(move) for move in line]
             if passes == (nothing,):
-                run_round(definition, moves, 3, True)
+                assert run_round(draft, moves, 3, True) == draft
                 continue
             with pytest.raises(AssertionError) as failure:
-                run_round(definition, moves, 3, True)
+                run_round(draft, moves, 3, True)
             lines = str(failure.value).splitlines()
             assert lines[0] == "join_the_task in round 3:"
             assert "changed:" in lines and "StartAt: a -> b" in lines
-            unchecked = joining(1, "{% $a %}")
-            run_round(unchecked, moves, 3, False)
-            assert unchecked["StartAt"] == "b"
+            assert run_round(draft, moves, 3, False).start == "b"
 
 
 def test_the_changes_of_a_pass_are_the_start_then_the_states():
     one, other = {"Type": "Pass"}, {"Type": "Succeed"}
     for start, end in itertools.product("ab", repeat=2):
         for state in [one, other]:
-            definition: dict[str, object] = {"StartAt": end, "States": {"a": state}}
-            found = changes_of(start, {"a": one}, definition)
+            found = changes_of(Draft(start, {"a": one}), Draft(end, {"a": state}))
             moved = [f"StartAt: {start} -> {end}"] if start != end else []
             assert found[: len(moved)] == moved
             assert len(found) == len(moved) + (0 if state is one else 2)
@@ -1397,9 +1400,8 @@ def test_a_pass_is_logged_at_debug_where_it_changes_a_definition(caplog, move, l
     for level in [logging.INFO, logging.DEBUG]:
         caplog.clear()
         with caplog.at_level(level, logger="sfnx.passes"):
-            definition = joining(1, "{% $a %}")
-            traced(move, definition)
-        assert definition["StartAt"] == ("b" if logged else "a")
+            found = traced(in_place(move), drafted(joining(1, "{% $a %}")))
+        assert found.start == ("b" if logged else "a")
         shown = logged and level == logging.DEBUG
         assert [r.getMessage().split("\n")[0] for r in caplog.records] == (
             ["join_the_task"] if shown else []

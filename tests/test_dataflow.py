@@ -10,7 +10,7 @@ from itertools import pairwise
 import pytest
 
 from sfnx.compiler import drop_dead_assignments, emitted, from_asl, live_reads
-from tests.machines import Picks
+from tests.machines import Picks, drafted
 
 VARIABLES = ("a", "b", "c")
 SEEDS = range(500)
@@ -154,8 +154,8 @@ def test_dead_assignments_and_their_passes_are_removed(seed, at_start):
             "States": {**prefix, **states},
         }
     )
-    drop_dead_assignments(definition)
-    assert emitted(definition) == {
+    dropped, _ = drop_dead_assignments(drafted(definition))
+    assert emitted(dropped.definition()) == {
         "StartAt": start if at_start else "entry",
         "States": expected,
     }
@@ -207,7 +207,8 @@ def test_only_assignments_contributing_to_the_return_remain(seed):
     remaining = list(expected)
     for name, following in pairwise(remaining):
         expected[name]["Next"] = following
-    drop_dead_assignments(definition)
-    assert emitted(definition) == {"StartAt": remaining[0], "States": expected}
-    drop_dead_assignments(definition)
-    assert emitted(definition) == {"StartAt": remaining[0], "States": expected}
+    dropped, _ = drop_dead_assignments(drafted(definition))
+    left = {"StartAt": remaining[0], "States": expected}
+    assert emitted(dropped.definition()) == left
+    again, _ = drop_dead_assignments(dropped)
+    assert emitted(again.definition()) == left
