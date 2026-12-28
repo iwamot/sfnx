@@ -481,13 +481,6 @@ def stronger_numeric_test(first: str, second: str) -> str | None:
     return first if (bound, op == "<=") <= (other_bound, other_op == "<=") else second
 
 
-def same_code(first: str, second: str) -> bool:
-    """Whether two codes have the same syntax tree, however they are spaced
-    or parenthesized; not where the parser cannot read either."""
-    one, other = tree_of(first), tree_of(second)
-    return one is not None and other is not None and shape(one) == shape(other)
-
-
 # The fields of a node that are evaluated once for each item: the filters and
 # the grouping of a step, and the terms of a sort.
 PER_ITEM = ("predicate", "stages", "group", "terms")

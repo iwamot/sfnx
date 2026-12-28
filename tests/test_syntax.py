@@ -36,8 +36,8 @@ from sfnx.syntax import (
     reads_own_states,
     reads_state_name,
     reads_the_name,
-    same_code,
     sensitivity,
+    shape,
     strictness,
     stronger_numeric_test,
     tree_of,
@@ -543,12 +543,18 @@ def test_code_that_reads_something_or_may_differ_is_no_constant():
     assert all(constant(code) == (False, None) for code in BROKEN)
 
 
+def shape_of(code: str) -> object:
+    tree = tree_of(code)
+    assert tree is not None, code
+    return shape(tree)
+
+
 def test_a_comment_says_nothing_wherever_it_stands_and_the_code_ends():
     codes = ["1", "$x.k", "'a' & $b", "$count([1, 2])", "($v := 1; $v)", "/a/"]
     comments = ["/* c */", "/**/", "/* c */ /* d */", "/* / * \n */"]
     for code, comment, end in itertools.product(codes, comments, ["", " ", "\n"]):
         for commented in [f"{code} {comment}{end}", f"{comment} {code}{end}"]:
-            assert same_code(commented, code), commented
+            assert shape_of(commented) == shape_of(code), commented
             assert constant(commented) == constant(code), commented
 
 
@@ -557,7 +563,7 @@ def test_code_that_is_broken_or_only_a_comment_has_no_tree():
         assert tree_of(code) is None, code
 
 
-def test_the_same_code_is_the_same_however_it_is_written():
+def test_code_has_one_shape_however_it_is_written():
     written = [
         ["$a + 1", "$a+1", " ($a + 1) ", "$a /* one */ + 1"],
         ["1 + $a", "(1)+$a"],
@@ -568,8 +574,8 @@ def test_the_same_code_is_the_same_however_it_is_written():
     ]
     for one, other in itertools.product(range(len(written)), repeat=2):
         for first, second in itertools.product(written[one], written[other]):
-            assert same_code(first, second) == (one == other), (first, second)
-    assert not any(same_code(code, code) for code in BROKEN)
+            same = shape_of(first) == shape_of(second)
+            assert same == (one == other), (first, second)
 
 
 # Paths a numeric test may be of, and what is no plain test of one.
