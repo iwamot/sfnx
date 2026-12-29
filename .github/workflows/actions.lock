@@ -10,7 +10,7 @@ workflows:
     '.github/workflows/dependency-review.yml': []
     '.github/workflows/oide.yml': []
     '.github/workflows/release.yml':
-        - 'iwamot/actions@d59dc05526e0ed61f0b9c7d6031339c4d482c42d'
+        - 'iwamot/actions@75ce6095856a3db0068d78e93a745bff6a32d6dc'
         - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/renovate.yml': []
     '.github/workflows/validate.yml': []
@@ -32,9 +32,9 @@ dependencies:
         commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
-    'iwamot/actions@d59dc05526e0ed61f0b9c7d6031339c4d482c42d':
-        ref: 'v2.21.0'
-        commit: 'sha1-d59dc05526e0ed61f0b9c7d6031339c4d482c42d'
+    'iwamot/actions@75ce6095856a3db0068d78e93a745bff6a32d6dc':
+        ref: 'v2.21.2'
+        commit: 'sha1-75ce6095856a3db0068d78e93a745bff6a32d6dc'
         owner_id: 16149
         repo_id: 1215968540
         uses:
