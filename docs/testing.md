@@ -96,7 +96,7 @@ Every state type, with the fields it has in JSONata mode:
 - **On a Map, inline or distributed**: `Items`, `ItemReader`, `ItemSelector`, `ItemBatcher`, `ResultWriter`, `Label` and the tolerated failures.
 - **The rest**: `Choices` and `Default` on a Choice, `Seconds` and `Timestamp` on a Wait, `Error` and `Cause` on a Fail, and `Next` and `End`.
 
-`MaxConcurrency` is evaluated, and fails the state where it is not a whole number of 0 or more, as in Step Functions, but changes nothing else. `Comment`, `Credentials`, the timing fields of a retrier, and the timeouts of a Task are read and have nothing to do in a local run. A field outside these raises `Unsupported`, the fields of JSONPath mode (`Parameters`, `ResultPath`, `InputPath`, ...) among them.
+`MaxConcurrency`, `TimeoutSeconds` and `HeartbeatSeconds` are evaluated, and fail the state where Step Functions does not take what they give, but change nothing else. `Comment`, `Credentials`, and the timing fields of a retrier are read and have nothing to do in a local run. A field outside these raises `Unsupported`, the fields of JSONPath mode (`Parameters`, `ResultPath`, `InputPath`, ...) among them.
 
 The Context Object has the fields it has in Step Functions, with `Execution.Input` the input given and placeholder values that do not change within a run and, but for `start_time`, are the same on every run (see [where a local run differs](#where-a-local-run-differs)):
 
@@ -113,7 +113,7 @@ The Context Object has the fields it has in Step Functions, with `Execution.Inpu
 
 ## Where a local run differs
 
-- **Time does not pass.** A Wait returns at once, a Retry does not wait between attempts, and `TimeoutSeconds` and `HeartbeatSeconds` never fire on their own; a tasks function raises `Failure("States.Timeout")` to take that path.
+- **Time does not pass.** A Wait returns at once, a Retry does not wait between attempts, and `TimeoutSeconds` and `HeartbeatSeconds` never fire on their own, but for a `TimeoutSeconds` of 0, which has passed already; a tasks function raises `Failure("States.Timeout")` to take that path.
 - **Some Context Object fields are not Step Functions'.** A child execution of a distributed Map reads the parent's `Execution.Id`, `Execution.Name` and `StateMachine.Id`, where in Step Functions it has its own, and `Execution.RedriveCount` is `0`, where an Express execution has none (measured). `Map.Item` has no `Source` when an `ItemReader` read the items.
 - **One thing at a time.** The branches of a Parallel and the iterations of a Map run one after another, in order, whatever `MaxConcurrency` says, so `calls` has that order.
 - **Items come from the tasks function.** An `ItemReader` is a call, and its `ReaderConfig` (such as `MaxItems`) is not applied to what the function returns. An `ItemBatcher` cuts batches by `MaxItemsPerBatch` only; `MaxInputBytesPerBatch` is not measured. A `ResultWriter` writes nothing, and the Map's result is a placeholder `MapRunArn` with the key of the manifest Step Functions would write.

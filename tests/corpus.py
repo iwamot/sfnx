@@ -225,6 +225,39 @@ except Declined as e:
     return {"status": status, "message": str(e)}
 return ys
 """
+CATCH_WITHOUT_A_MESSAGE = """\
+def check(x):
+    raise Declined
+
+try:
+    inline_map(check, [1])
+except Declined as e:
+    return [str(e), f"no: {e}", str(e) == ""]
+"""
+RAISE_AGAIN_WITHOUT_A_MESSAGE = """\
+def check(x):
+    raise Declined()
+
+def checked(y):
+    try:
+        inline_map(check, [y])
+    except Declined:
+        raise
+
+try:
+    inline_map(checked, [1])
+except Declined as e:
+    return f"declined: {e}"
+"""
+RAISE_WHAT_THE_INPUT_HOLDS = """\
+def check(x):
+    raise Declined(x)
+
+try:
+    inline_map(check, [input["x"]])
+except Declined as e:
+    return str(e)
+"""
 ASSIGNS_NOTHING = """\
 status = input["status"]
 
@@ -887,6 +920,35 @@ CASES: tuple[Case, ...] = (
         "is not made",
         backs="a catcher's also read `$states.errorOutput` and `$states.input`",
         states=("Pass", "Map", "Succeed"),
+    ),
+    Case(
+        "catch-reads-no-message-as-an-empty-one",
+        "catch",
+        CATCH_WITHOUT_A_MESSAGE,
+        {},
+        Value(["", "no: ", True]),
+        "a Fail without a Cause would give the catcher null for it",
+    ),
+    Case(
+        "raise-again-without-a-message",
+        "catch",
+        RAISE_AGAIN_WITHOUT_A_MESSAGE,
+        {},
+        Value("declined: "),
+        "the Fail that raises again reads the Cause it caught, and one that "
+        "is null would fail it with another error",
+    ),
+    *(
+        Case(
+            f"raise-{name}-of-the-input",
+            "catch",
+            RAISE_WHAT_THE_INPUT_HOLDS,
+            {"x": x},
+            Value(text),
+            "a Cause that is no string would fail the Fail with another error "
+            "than the one raised",
+        )
+        for name, x, text in [("a-number", 5, "5"), ("a-string", "no", "no")]
     ),
     Case(
         "arithmetic-in-the-return-fails-as-the-assign",

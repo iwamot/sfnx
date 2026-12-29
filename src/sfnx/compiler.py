@@ -2335,10 +2335,14 @@ class Scope:
         read = self.raise_pending(message)
         if read is not False:
             cause, origins = read
-        if cause is not None:
-            if cause.type is not None and cause.type.kinds != {STRING}:
-                cause = text(cause)
-            state["Cause"] = cause
+        # A Fail without a Cause gives a catcher null for it, where Python's
+        # message is empty, and one that gives no string fails with
+        # States.QueryEvaluationError in the place of the error (measured).
+        if cause is None:
+            state["Cause"] = ""
+        else:
+            known = cause.type is not None and cause.type.kinds == {STRING}
+            state["Cause"] = cause if known else text(cause)
         self.flush()
         self.add("raise", state, node, origins)
 
