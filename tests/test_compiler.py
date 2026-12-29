@@ -18,15 +18,18 @@ from sfnx import testing
 from sfnx.compiler import (
     INITIAL,
     MAX_WAIT,
+    NAMED_ASSIGNS,
     STATE_CALLS,
     UNKNOWN,
     UNPACKED,
     Draft,
     Handler,
+    Pending,
     Reaching,
     Refusal,
     after,
     alone,
+    always_the_same,
     annotate,
     appending,
     as_assignment,
@@ -34,6 +37,7 @@ from sfnx.compiler import (
     assigned_before_failures,
     assigned_names,
     assigns,
+    at_catchers,
     both_reads,
     bound_in,
     bound_once,
@@ -42,6 +46,8 @@ from sfnx.compiler import (
     called_function,
     calls_state,
     can_be_named,
+    catcher_of,
+    catcher_to,
     caught_around,
     caught_reads,
     changed_copy,
@@ -60,15 +66,21 @@ from sfnx.compiler import (
     each_scope,
     emitted,
     ended,
+    ending,
     ends_as_it_returns,
     error_and_message,
+    error_output,
     evaluated_on_each_way,
     excepted,
     execution_type_of,
+    failing,
+    failing_again,
     flags,
     from_asl,
     given_arguments,
     global_names,
+    handlers_reached,
+    if_chain,
     in_place_of,
     is_machine,
     is_range,
@@ -99,6 +111,7 @@ from sfnx.compiler import (
     only_return,
     pair_loop,
     passed_function,
+    pending_pass,
     placed,
     reaching,
     reaching_of,
@@ -114,6 +127,7 @@ from sfnx.compiler import (
     replaceable,
     reraises,
     returned,
+    right_after,
     run_round,
     same_tries,
     scope_states,
@@ -123,6 +137,7 @@ from sfnx.compiler import (
     starting,
     stored,
     traced,
+    types_caught,
     unsupported,
     values_unpacked,
     waiting,
@@ -575,6 +590,197 @@ def test_an_error_raised_again_is_caught_where_a_clause_around_may_take_it():
             # In one try or in one around another.
             assert caught_around(errors, [handlers]) is caught
             assert caught_around(errors, [[each] for each in handlers]) is caught
+
+
+TRIES = [
+    [Handler(ast.ExceptHandler(), errors, None) for errors in clauses]
+    for clauses in ([], [["A"]], [["B"], ["A", "B"]], [["B"], [EVERYTHING]])
+]
+
+
+def test_a_raise_goes_to_the_clause_that_takes_it_in_python():
+    kinds = {name: type(name, (Exception,), {}) for name in ("A", "B", "C")}
+
+    def taken(error: str, tries: list[list[Handler]]) -> object:
+        """The clause the raise goes to as Python runs it, by its place."""
+        code = [f"raise {error}"]
+        for depth, handlers in enumerate(tries[::-1]):
+            if handlers:
+                code = ["try:", *(f"  {line}" for line in code)]
+            for place, handler in enumerate(handlers):
+                types = "Exception" if handler.errors == [EVERYTHING] else None
+                types = types or f"({', '.join(handler.errors)},)"
+                code += [f"except {types}:", f"  taken = {(depth, place)}"]
+        code = ["try:", *(f"  {line}" for line in code), "except Exception: pass"]
+        return ran("\n".join(code), taken=None, **kinds)["taken"]
+
+    for size in range(3):
+        for tries in itertools.product(TRIES, repeat=size):
+            places = {
+                (depth, place): handler
+                for depth, handlers in enumerate(tries[::-1])
+                for place, handler in enumerate(handlers)
+            }
+            for error in kinds:
+                found = catcher_of(error, [*tries])
+                assert found is places.get(taken(error, [*tries]))
+
+
+def test_the_clauses_reached_are_all_that_some_error_goes_to():
+    for size in range(4):
+        for tries in itertools.product(TRIES, repeat=size):
+            reached = list(handlers_reached([*tries]))
+            inner_first = [handler for handlers in tries[::-1] for handler in handlers]
+            assert reached == inner_first[: len(reached)]
+            # All of them, or up to the first that takes every error.
+            everything = [handler.errors == [EVERYTHING] for handler in reached]
+            assert True not in everything[:-1]
+            assert len(reached) == len(inner_first) or everything[-1]
+            for error in ("A", "B", "C"):
+                found = catcher_of(error, [*tries])
+                assert found is None or any(found is handler for handler in reached)
+
+
+def test_a_catch_assigns_the_error_where_its_clause_names_it():
+    for errors, variable in itertools.product(
+        (["A"], ["A", "B"], [EVERYTHING]), (None, "exc")
+    ):
+        handler = Handler(ast.ExceptHandler(), errors, variable)
+        catcher = catcher_to(handler, str.upper)
+        given = emitted(catcher)
+        assigned = {"EXC": "{% $states.errorOutput %}"}
+        expected = {"ErrorEquals": errors}
+        assert given == (expected | {"Assign": assigned} if variable else expected)
+
+
+def test_a_clause_names_one_class_or_several():
+    for written, names in {
+        "A": ["A"],
+        "(A,)": ["A"],
+        "(A, m.B)": ["A", "m.B"],
+        "m.B": ["m.B"],
+    }.items():
+        (statement,) = body("try:", "    pass", f"except {written}:", "    pass")
+        assert isinstance(statement, ast.Try)
+        assert [ast.unparse(t) for t in types_caught(statement.handlers[0])] == names
+    (bare,) = body("try:", "    pass", "except:", "    pass")
+    assert isinstance(bare, ast.Try)
+    rejects(lambda: types_caught(bare.handlers[0]), "name what to catch")
+
+
+def test_a_fail_has_a_cause_that_is_a_string():
+    assert failing("E", None) == {"Type": "Fail", "Error": "E", "Cause": ""}
+    values = {"'no'": "no", "$n": "3", "$s": "yes", "[1, 2]": "[1,2]", "null": "null"}
+    names = {"n": 3, "s": "yes"}
+    kinds = {
+        "'no'": of(STRING),
+        "$s": of(STRING),
+        "$n": of(NUMBER),
+        "[1, 2]": of(ARRAY),
+    }
+    for code, shown in values.items():
+        for known in (kinds.get(code), None):
+            state = failing("E", expression(code, type=known, defined=True))
+            assert (state["Type"], state["Error"]) == ("Fail", "E")
+            cause = state["Cause"]
+            assert isinstance(cause, Expr)
+            assert testing.evaluate(cause.code, names, {}) == shown
+
+
+def test_an_error_raised_again_is_the_one_its_variable_holds():
+    held = {"Error": "E", "Cause": "why"}
+    state = failing_again("exc")
+    assert state["Type"] == "Fail"
+    for key, value in held.items():
+        read = state[key]
+        assert isinstance(read, Expr)
+        assert testing.evaluate(read.code, {"exc": held}, {}) == value
+
+
+def test_what_a_raise_gives_its_clause_is_the_error_and_its_message_as_text():
+    raising = ast.parse("\n\nraise E(f(3))").body[0]
+    assert isinstance(raising, ast.Raise)
+    for message, known, cause in [
+        (None, False, ""),
+        ("'no'", True, "no"),
+        ("n", False, "3"),
+        ("s", True, "yes"),
+    ]:
+        node = None if message is None else parsed(message)
+        output = error_output("E", node, known, raising)
+        code = f"output = {ast.unparse(output)}"
+        given = {"Error": "E", "Cause": cause}
+        assert ran(code, n=3, s="yes")["output"] == given
+        # A mistake in it is told on the line of the raise, or in the message.
+        assert output.lineno == raising.lineno
+
+
+def test_a_state_that_ends_a_machine_has_an_output_where_it_is_not_its_result():
+    for code in ("$states.result", "$states.result.a", "1", "$a"):
+        value = expression(code)
+        fields = {"End": True} | ({} if code == "$states.result" else {"Output": value})
+        assert ending(value) == fields
+
+
+def test_the_pass_of_assignments_holds_them_in_order_under_their_comments():
+    statement = body("x = 1")[0]
+    values = [("b", literal(1)), ("a", literal(2))]
+    remarks = ["first", "second"]
+    for size, count, named in itertools.product(range(3), range(3), (False, True)):
+        pending = Pending(
+            values=dict(values[:size]),
+            remarks=tuple(remarks[:count]),
+            named=("Named", statement) if named else None,
+            own=frozenset(name for name, _ in values[:size]),
+        )
+        state = pending_pass(pending, str.upper)
+        assert list(state)[:1] == ["Type"] and state["Type"] == "Pass"
+        given = state["Assign"]
+        assert isinstance(given, dict)
+        assert [*given.items()] == [(name.upper(), v) for name, v in values[:size]]
+        assert state.get("Comment") == ("\n".join(remarks[:count]) or None)
+        own = sorted(name.upper() for name, _ in values[:size]) if named else None
+        assert state.get(NAMED_ASSIGNS) == own
+
+
+def test_a_value_is_sure_where_it_gives_the_same_each_time():
+    for defined, total, volatile in itertools.product((False, True), repeat=3):
+        code = "$random()" if volatile else "$a"
+        value = expression(code, defined=defined, total=total)
+        assert value.volatile is volatile
+        assert always_the_same(value) is (defined and total and not volatile)
+
+
+def test_control_is_right_after_a_state_where_it_alone_leads_on():
+    first, second = {"Type": "Task"}, {"Type": "Task"}
+    catcher = {"ErrorEquals": ["A"]}
+    ways = [(first, "Next"), (first, "Default"), (second, "Next"), (catcher, "Next")]
+    for size in range(4):
+        for tails in itertools.product(ways, repeat=size):
+            # The other state is equal to it, and is not it.
+            alone = len(tails) == 1 and tails[0] is ways[0]
+            assert right_after(first, [*tails]) is alone
+            caught = size > 0 and all(tail is ways[3] for tail in tails)
+            assert at_catchers([*tails]) is caught
+
+
+def test_an_if_is_tested_in_turn_with_its_elifs():
+    for count, otherwise in itertools.product(
+        range(1, 4), ([], ["w = 0"], ["w = 0", "if z: w = 1"], ["if z: w = 1", "w = 0"])
+    ):
+        lines = []
+        for i in range(count):
+            lines += [f"{'elif' if i else 'if'} t{i}:", f"    w = {i}"]
+        if otherwise:
+            lines += ["else:", *(f"    {line}" for line in otherwise)]
+        (node,) = body(*lines)
+        assert isinstance(node, ast.If)
+        chain, last = if_chain(node)
+        assert [ast.unparse(one.test) for one in chain] == [
+            f"t{i}" for i in range(count)
+        ]
+        written = [ast.unparse(ast.parse(line)) for line in otherwise]
+        assert [ast.unparse(statement) for statement in last] == written
 
 
 def test_a_state_is_made_by_the_calls_that_are_states():
