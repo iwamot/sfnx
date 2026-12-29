@@ -637,10 +637,11 @@ class Scope:
         state keeps through the passes, as NAMED marks it."""
         self.result = None
         self.opening = False
-        if self.locations is not None:
-            located = self.locations.line(origins)
+        located = self.located(origins)
+        if located is not None:
             remark = state.get("Comment")
-            state = commented(state, f"{remark}\n{located}" if remark else located)
+            assert remark is None or isinstance(remark, str)
+            state = commented(state, joined_remarks([remark, located]) or located)
         if named:
             # The caller links the state it holds, such as a Choice's Default.
             state[NAMED] = base
@@ -652,6 +653,10 @@ class Scope:
         self.enclosing[added] = self.within()
         return added
 
+    def located(self, origins: list[Origin]) -> str | None:
+        """Where a state comes from, for its comment, where locations are kept."""
+        return None if self.locations is None else self.locations.line(origins)
+
     def flush(self) -> None:
         holding = self.holds_pending()
         result = self.following()
@@ -660,21 +665,12 @@ class Scope:
         if not pending:
             return
         assert pending.node is not None
-        assign: dict[str, object] = {
-            self.spelling(k): value for k, value in pending.values.items()
-        }
         node = pending.node
         origins = [*pending.origins]
         remarks = [*pending.remarks]
+        state = pending_pass(pending, self.spelling)
         if pending.named is not None:
             # A named assignment keeps a Pass of its own.
-            state: dict[str, object] = {
-                "Type": "Pass",
-                "Assign": assign,
-                NAMED_ASSIGNS: sorted(self.spelling(n) for n in pending.own),
-            }
-            if remarks:
-                state = commented(state, "\n".join(remarks))
             self.insert(pending.named[0], state, node, origins, True)
             return
         if holding:
@@ -688,9 +684,6 @@ class Scope:
             values = pending.caught if same else pending.values
             if self.spread(values, origins, remarks):
                 return
-        state: dict[str, object] = {"Type": "Pass", "Assign": assign}
-        if remarks:
-            state = commented(state, "\n".join(remarks))
         self.insert(pending.base, state, node, origins)
 
     def fold(
@@ -708,12 +701,9 @@ class Scope:
         state["Assign"] = then(
             assign, {self.spelling(name): value for name, value in folded.items()}
         )
-        remark = "\n".join(r for r in (result.remark, *remarks) if r) or None
+        remark = joined_remarks([result.remark, *remarks])
         origins = result.origins + origins
-        comment = remark
-        if self.locations is not None:
-            located = self.locations.line(origins)
-            comment = f"{remark}\n{located}" if remark else located
+        comment = joined_remarks([remark, self.located(origins)])
         if comment:
             commented(state, comment)
         return Result(state, {**result.values, **folded}, origins, remark)
@@ -922,73 +912,74 @@ class Scope:
         called = called_directly(node, self.function_names())
         if called is not None:
             self.expand(node, called)
-        elif isinstance(node, ast.Return) and self.expansions:
+        else:
+            self.one_statement(node)
+
+    @functools.singledispatchmethod
+    def one_statement(self, node: ast.stmt) -> None:
+        """A statement that is no call of a function here, by its kind."""
+        raise CompileError(unsupported(node, self.parameters), node)
+
+    @one_statement.register
+    def nothing(self, node: ast.Pass) -> None:
+        """pass adds no state."""
+
+    @one_statement.register
+    def give(self, node: ast.Return) -> None:
+        if self.expansions:
             self.give_back(node)
-        elif isinstance(node, ast.Assign):
-            if len(node.targets) != 1:
-                raise CompileError(
-                    "assign one variable per statement: x = ...", node.targets[-1]
-                )
-            self.assign(node.targets[0], node.value, None)
-        elif isinstance(node, ast.AnnAssign):
-            if node.value is None:
-                self.declare(node)
-            else:
-                self.assign(node.target, node.value, node.annotation)
-        elif isinstance(node, ast.AugAssign):
-            self.augment(node)
-        elif isinstance(node, ast.Return):
-            if node.value is None:
-                self.end_without_value(node, [self.here()])
-            elif self.named_here(node) or not (
-                self.return_pending(node.value, node)
-                or self.end_with_result(node.value)
-            ):
-                self.finish(*self.translator.statement_value(node.value), node)
-        elif (
-            isinstance(node, ast.If)
-            and not self.named_here(node)
-            and (conditional := self.as_conditional(node)) is not None
+        elif node.value is None:
+            self.end_without_value(node, [self.here()])
+        elif self.named_here(node) or not (
+            self.return_pending(node.value, node) or self.end_with_result(node.value)
         ):
-            target, value = conditional
-            self.assign(target, value, None)
-        elif isinstance(node, ast.If):
+            self.finish(*self.translator.statement_value(node.value), node)
+
+    @one_statement.register
+    def assign_one(self, node: ast.Assign) -> None:
+        if len(node.targets) != 1:
+            raise CompileError(
+                "assign one variable per statement: x = ...", node.targets[-1]
+            )
+        self.assign(node.targets[0], node.value, None)
+
+    @one_statement.register
+    def assign_annotated(self, node: ast.AnnAssign) -> None:
+        if node.value is None:
+            self.declare(node)
+        else:
+            self.assign(node.target, node.value, node.annotation)
+
+    @one_statement.register
+    def decide_or_assign(self, node: ast.If) -> None:
+        conditional = None if self.named_here(node) else self.as_conditional(node)
+        if conditional is None:
             self.branch(node)
-        elif isinstance(node, ast.While):
-            self.while_loop(node)
-        elif isinstance(node, ast.For):
-            self.for_loop(node)
-        elif isinstance(node, (ast.Break, ast.Continue)):
-            self.leave(node)
-        elif isinstance(node, ast.Raise):
-            self.fail(node)
-        elif isinstance(node, ast.Try):
-            self.attempt(node)
-        elif isinstance(node, ast.Expr) and self.called(node.value, "wait"):
+        else:
+            self.assign(*conditional, None)
+
+    @one_statement.register
+    def evaluate(self, node: ast.Expr) -> None:
+        """A call on a line of its own: one that makes a state or changes a
+        list."""
+        if self.called(node.value, "wait"):
             assert isinstance(node.value, ast.Call)
             self.wait(node.value)
-        elif isinstance(node, ast.Expr) and self.makes_state(node.value):
+        elif self.makes_state(node.value):
             _, call = self.translator.statement_value(node.value)
             assert call is not None
             self.flush()
             remark = self.remark
             added = self.add_call(call.name, call, {}, node)
             self.result = Result(self.graph.states[added], {}, [self.here()], remark)
-        elif isinstance(node, ast.Expr) and self.appended(node):
-            return
-        elif isinstance(node, ast.FunctionDef):
-            self.define(node)
-        elif isinstance(node, ast.Pass):
-            return
-        else:
-            if (
-                isinstance(node, ast.Expr)
-                and isinstance(node.value, ast.Call)
-                and isinstance(node.value.func, ast.Name)
+        elif not self.appended(node):
+            if isinstance(node.value, ast.Call) and isinstance(
+                node.value.func, ast.Name
             ):
                 self.translator.check_import(node.value.func)
             raise CompileError(unsupported(node, self.parameters), node)
 
+    @one_statement.register
     def augment(self, node: ast.AugAssign) -> None:
         """x += v as x = x + v, a list's included: xs += [x] assigns xs the
         list with x appended."""
@@ -1314,6 +1305,7 @@ class Scope:
             node,
         )
 
+    @one_statement.register
     def define(self, node: ast.FunctionDef) -> None:
         if node.name in self.bindings:
             raise CompileError(
@@ -1657,10 +1649,9 @@ class Scope:
         """Clear the pending assignments for a state that ends the path in
         their place, which carries their comments and where they come from,
         before origins, its own."""
-        remarks = [*self.pending.remarks, self.remark]
         located = [*self.pending.origins, *origins]
+        self.remark = joined_remarks([*self.pending.remarks, self.remark])
         self.pending = Pending()
-        self.remark = "\n".join(r for r in remarks if r) or None
         return located
 
     def end_with_result(
@@ -1697,9 +1688,7 @@ class Scope:
             state, result.remark, result.origins + (origins or [self.here()])
         )
         state.pop("Assign", None)
-        if value.code != "$states.result":
-            state["Output"] = value
-        state["End"] = True
+        state.update(ending(value))
         return True
 
     def describe_end(
@@ -1708,34 +1697,26 @@ class Scope:
         """Comment a state that ends a path in place of a return with what it
         was already described by, the return's own comment and, where
         locations are kept, where both come from."""
-        remark = "\n".join(r for r in (remark, self.remark) if r) or None
+        comment = joined_remarks([remark, self.remark, self.located(origins)])
         self.remark = None
-        if self.locations is not None:
-            located = self.locations.line(origins)
-            remark = f"{remark}\n{located}" if remark else located
-        if remark:
-            commented(state, remark)
+        if comment:
+            commented(state, comment)
 
     def catching(self) -> str | None:
         """The name an except clause binds the error to, while control is
         still at the catchers that lead to it."""
         if not self.handling or self.handling[-1].variable is None:
             return None
-        tails = self.graph.tails
-        if tails and all("ErrorEquals" in container for container, _ in tails):
+        if at_catchers(self.graph.tails):
             return self.handling[-1].variable
         return None
 
     def following(self) -> Result | None:
         """The Task, Parallel or Map just added, while control is right after
         it: a branch or a loop moves control without adding a state."""
-        result = self.result
-        if result is None:
+        if self.result is None or not right_after(self.result.state, self.graph.tails):
             return None
-        tails = self.graph.tails
-        if len(tails) != 1 or tails[0][0] is not result.state or tails[0][1] != "Next":
-            return None
-        return result
+        return self.result
 
     def holds_still(self, values: list[Expr]) -> bool:
         """Whether values read the same in the Assign or the Output of the
@@ -1856,10 +1837,7 @@ class Scope:
             return
         # A Task at the end ends the machine itself; its output is the result
         # unless the return makes something of it.
-        ending: dict[str, object] = {}
-        if value.code != "$states.result":
-            ending["Output"] = value
-        self.add_call("return", call, {**ending, "End": True}, node)
+        self.add_call("return", call, ending(value), node)
 
     def add_call(
         self, base: str, call: StateCall, fields: dict[str, object], node: ast.AST
@@ -1871,29 +1849,19 @@ class Scope:
         self.catchable += 1
         if call.retry is not None:
             state["Retry"] = retriers(call.retry, self.module, self.translator.holds)
-        catchers: list[dict[str, object]] = []
-        for handlers in reversed(self.tries):
-            for handler in handlers:
-                catcher: dict[str, object] = {"ErrorEquals": handler.errors}
-                if handler.variable:
-                    error = self.spelling(handler.variable)
-                    # The error output is always there in a catcher.
-                    caught = expression("$states.errorOutput", defined=True, total=True)
-                    catcher["Assign"] = {error: caught}
-                catchers.append(catcher)
-                # The state's own Assign does not happen when it fails.
-                flow = Flow(
-                    dict(self.bindings),
-                    dict(self.declared),
-                    [(catcher, "Next")],
-                    dict(self.functions),
-                    set(self.partial),
-                )
-                handler.flows.append(flow)
-                if handler.errors == [EVERYTHING]:
-                    break
-            if catchers and catchers[-1]["ErrorEquals"] == [EVERYTHING]:
-                break
+        catchers = []
+        for handler in handlers_reached(self.tries):
+            catcher = catcher_to(handler, self.spelling)
+            catchers.append(catcher)
+            # The state's own Assign does not happen when it fails.
+            flow = Flow(
+                dict(self.bindings),
+                dict(self.declared),
+                [(catcher, "Next")],
+                dict(self.functions),
+                set(self.partial),
+            )
+            handler.flows.append(flow)
         if catchers:
             state["Catch"] = catchers
         return self.add(base, {**state, **fields}, node)
@@ -2294,6 +2262,7 @@ class Scope:
             return state, None
         return state, of(ARRAY, items=joined(returned))
 
+    @one_statement.register
     def fail(self, node: ast.Raise) -> None:
         """raise as Fail: the class names the Error, the message is the Cause."""
         if node.exc is None:
@@ -2315,36 +2284,22 @@ class Scope:
             assert handling.variable is not None
             caught_error = self.spelling(handling.variable)
             self.flush()
-            state: dict[str, object] = {
-                "Type": "Fail",
-                "Error": expression(f"${caught_error}.Error"),
-                "Cause": expression(f"${caught_error}.Cause"),
-            }
-            self.add("raise", state, node)
+            self.add("raise", failing_again(caught_error), node)
             return
         # A Fail has no chained cause, so `from ...` changes nothing in ASL.
         exception, message = error_and_message(node.exc)
         error = raised(self.translator.holds(exception), self.module)
-        handler = self.catcher_of(error)
+        handler = catcher_of(error, self.tries)
         if handler is not None:
             self.divert(handler, error, message, node)
             return
-        state: dict[str, object] = {"Type": "Fail", "Error": error}
         cause = None if message is None else self.translator.expr(message)
         origins = None
         read = self.raise_pending(message)
         if read is not False:
             cause, origins = read
-        # A Fail without a Cause gives a catcher null for it, where Python's
-        # message is empty, and one that gives no string fails with
-        # States.QueryEvaluationError in the place of the error (measured).
-        if cause is None:
-            state["Cause"] = ""
-        else:
-            known = cause.type is not None and cause.type.kinds == {STRING}
-            state["Cause"] = cause if known else text(cause)
         self.flush()
-        self.add("raise", state, node, origins)
+        self.add("raise", failing(error, cause), node, origins)
 
     def raise_pending(
         self, message: ast.expr | None
@@ -2362,9 +2317,7 @@ class Scope:
             return False
         read = self.read_with({}, message).variables if message is not None else set()
         if not all(
-            v.defined and v.total and not v.volatile
-            for name, v in pending.items()
-            if name in read
+            always_the_same(value) for name, value in pending.items() if name in read
         ):
             return False
         cause = None
@@ -2373,15 +2326,6 @@ class Scope:
             if self.read_by_name(message, pending):
                 return False
         return cause, self.take_pending([self.here()])
-
-    def catcher_of(self, error: str) -> Handler | None:
-        """The except clause a raise of the error goes to, as Python picks it:
-        the innermost try first, and its clauses in order."""
-        for handlers in reversed(self.tries):
-            for handler in handlers:
-                if error in handler.errors or handler.errors == [EVERYTHING]:
-                    return handler
-        return None
 
     def divert(
         self, handler: Handler, error: str, message: ast.expr | None, node: ast.Raise
@@ -2393,28 +2337,16 @@ class Scope:
         before it where it can."""
         self.catchable += 1
         if handler.variable is not None:
-            made: list[ast.expr] = []
-            cause: ast.expr = ast.Constant("")
-            if message is not None:
-                cause = message
-                known = self.translator.expr(cause).type
-                if known is None or known.kinds != {STRING}:
-                    function = ast.Name("str", ast.Load())
-                    cause = ast.Call(function, [cause], [])
-                    made += [function, cause]
-            else:
-                made.append(cause)
-            error_key, cause_key = ast.Constant("Error"), ast.Constant("Cause")
-            name = ast.Constant(error)
-            output = ast.Dict([error_key, cause_key], [name, cause])
-            target = ast.Name(handler.variable, ast.Store())
-            for new in (*made, error_key, cause_key, name, output, target):
-                ast.copy_location(new, node)
+            known = None if message is None else self.translator.expr(message).type
+            known_text = known is not None and known.kinds == {STRING}
+            output = error_output(error, message, known_text, node)
+            target = ast.copy_location(ast.Name(handler.variable, ast.Store()), node)
             self.assign(target, output, None)
         self.flush()
         handler.flows.append(self.save())
         self.graph.tails = []
 
+    @one_statement.register
     def attempt(self, node: ast.Try) -> None:
         """try as a Catch on each Task in its body. An except clause runs from
         wherever a Task failed, with the variables bound there."""
@@ -2426,14 +2358,8 @@ class Scope:
             )
         handlers = []
         for position, clause in enumerate(node.handlers):
-            if clause.type is None:
-                raise CompileError("name what to catch: except Exception", clause)
-            types = (
-                clause.type.elts
-                if isinstance(clause.type, ast.Tuple)
-                else [clause.type]
-            )
-            errors = caught([self.translator.holds(t) for t in types], self.module)
+            types = [self.translator.holds(t) for t in types_caught(clause)]
+            errors = caught(types, self.module)
             if errors == [EVERYTHING] and position != len(node.handlers) - 1:
                 raise CompileError(
                     "except Exception catches every error, so the clauses after "
@@ -2487,31 +2413,21 @@ class Scope:
         """if / elif / else as one Choice: a rule per test, and Default for the
         else branch or for what follows the if."""
         self.flush()
-        tests: list[tuple[ast.expr, list[ast.stmt]]] = []
-        headers: list[ast.If] = []
-        current = node
-        while True:
-            tests.append((current.test, current.body))
-            headers.append(current)
-            if len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
-                current = current.orelse[0]
-                continue
-            otherwise = current.orelse
-            break
+        chain, otherwise = if_chain(node)
         rules: list[dict[str, object]] = []
         bodies: list[tuple[list[ast.stmt], dict[str, Type], dict[str, object]]] = []
         # A later rule is only tested when the earlier ones did not hold.
         failed: dict[str, Type] = {}
-        for test, body in tests:
+        for one in chain:
             narrowed = self.translator.narrowed(failed)
-            condition = narrowed.condition(test)
-            when, unless = narrowed.narrowing(test)
+            condition = narrowed.condition(one.test)
+            when, unless = narrowed.narrowing(one.test)
             rule: dict[str, object] = {"Condition": condition}
             rules.append(rule)
-            bodies.append((body, {**failed, **when}, rule))
+            bodies.append((one.body, {**failed, **when}, rule))
             failed = {**failed, **unless}
         state: dict[str, object] = {"Type": "Choice", "Choices": rules}
-        origins = [Origin(h, header=True) for h in headers]
+        origins = [Origin(one, header=True) for one in chain]
         self.add("if", state, node, origins)
         start = self.save()
         ends = []
@@ -2684,6 +2600,7 @@ class Scope:
                     needed[name] = union(declared, flow.bindings[name].type)
         return needed
 
+    @one_statement.register
     def leave(self, node: ast.Break | ast.Continue) -> None:
         depth = self.expansions[-1].depth if self.expansions else 0
         if len(self.loops) <= depth:
@@ -2706,6 +2623,7 @@ class Scope:
                 node.orelse[0],
             )
 
+    @one_statement.register
     def while_loop(self, node: ast.While) -> None:
         """while as a Choice that the body leads back to. while True has no
         Choice: the body leads back to its first state."""
@@ -2812,6 +2730,7 @@ class Scope:
         self.hidden.add(name)
         return name
 
+    @one_statement.register
     def for_loop(self, node: ast.For) -> None:
         """for over a list, the keys of a dict, or a range, as a counter the
         body leads back to through its increment. Two variables come from
@@ -3470,6 +3389,130 @@ def caught_around(errors: list[str], tries: list[list[Handler]]) -> bool:
         for handlers in tries
         for handler in handlers
     )
+
+
+def catcher_of(error: str, tries: list[list[Handler]]) -> Handler | None:
+    """The except clause a raise of the error goes to, as Python picks it:
+    the innermost try first, and its clauses in order."""
+    for handlers in reversed(tries):
+        for handler in handlers:
+            if error in handler.errors or handler.errors == [EVERYTHING]:
+                return handler
+    return None
+
+
+def handlers_reached(tries: list[list[Handler]]) -> Iterator[Handler]:
+    """The except clauses a state that fails may lead to, in the order they are
+    tried: those of the innermost try first. One for Exception matches
+    everything, so nothing follows it."""
+    for handlers in reversed(tries):
+        for handler in handlers:
+            yield handler
+            if handler.errors == [EVERYTHING]:
+                return
+
+
+def catcher_to(handler: Handler, spelled: Callable[[str], str]) -> dict[str, object]:
+    """The Catch that leads to an except clause, which assigns the error to the
+    variable of the clause, if it has one."""
+    catcher: dict[str, object] = {"ErrorEquals": handler.errors}
+    if handler.variable:
+        # The error output is always there in a catcher.
+        error = expression("$states.errorOutput", defined=True, total=True)
+        catcher["Assign"] = {spelled(handler.variable): error}
+    return catcher
+
+
+def types_caught(clause: ast.ExceptHandler) -> list[ast.expr]:
+    """The classes an except clause names."""
+    if clause.type is None:
+        raise CompileError("name what to catch: except Exception", clause)
+    return clause.type.elts if isinstance(clause.type, ast.Tuple) else [clause.type]
+
+
+def failing(error: str, cause: Expr | None) -> dict[str, object]:
+    """The Fail a raise ends with. One without a Cause gives a catcher null for
+    it, where Python's message is empty, and one whose Cause is no string fails
+    with States.QueryEvaluationError in the place of the error (measured)."""
+    if cause is None:
+        return {"Type": "Fail", "Error": error, "Cause": ""}
+    known = cause.type is not None and cause.type.kinds == {STRING}
+    return {"Type": "Fail", "Error": error, "Cause": cause if known else text(cause)}
+
+
+def failing_again(caught_error: str) -> dict[str, object]:
+    """The Fail that raises again the error a variable holds."""
+    return {
+        "Type": "Fail",
+        "Error": expression(f"${caught_error}.Error"),
+        "Cause": expression(f"${caught_error}.Cause"),
+    }
+
+
+def error_output(
+    error: str, message: ast.expr | None, known_text: bool, node: ast.Raise
+) -> ast.Dict:
+    """What a catcher would assign for a raise, as an expression: its Error, and
+    its Cause as a string, which known_text tells the message is."""
+    if message is None:
+        cause: ast.expr = ast.copy_location(ast.Constant(""), node)
+    elif known_text:
+        cause = message
+    else:
+        function = ast.copy_location(ast.Name("str", ast.Load()), node)
+        cause = ast.copy_location(ast.Call(function, [message], []), node)
+    error_key, cause_key, name = (
+        ast.copy_location(ast.Constant(value), node)
+        for value in ("Error", "Cause", error)
+    )
+    return ast.copy_location(ast.Dict([error_key, cause_key], [name, cause]), node)
+
+
+def ending(value: Expr) -> dict[str, object]:
+    """The fields with which a Task, a Parallel or a Map ends a machine that
+    returns value. Its output is its result unless the return makes something
+    of it."""
+    if value.code == "$states.result":
+        return {"End": True}
+    return {"Output": value, "End": True}
+
+
+def pending_pass(pending: Pending, spelled: Callable[[str], str]) -> dict[str, object]:
+    """The Pass that the assignments share. One a comment names keeps note of
+    those of the statement it is on."""
+    state: dict[str, object] = {
+        "Type": "Pass",
+        "Assign": {spelled(name): value for name, value in pending.values.items()},
+    }
+    if pending.named is not None:
+        state[NAMED_ASSIGNS] = sorted(spelled(name) for name in pending.own)
+    comment = joined_remarks(pending.remarks)
+    return state if comment is None else commented(state, comment)
+
+
+def always_the_same(value: Expr) -> bool:
+    """Whether a value neither fails, is undefined nor changes on evaluation."""
+    return value.defined and value.total and not value.volatile
+
+
+def at_catchers(tails: list[tuple[dict[str, object], str]]) -> bool:
+    """Whether control is at nothing but the catchers that lead to a clause."""
+    return bool(tails) and all("ErrorEquals" in container for container, _ in tails)
+
+
+def right_after(
+    state: dict[str, object], tails: list[tuple[dict[str, object], str]]
+) -> bool:
+    """Whether control is at the end of the state, and nowhere else."""
+    return len(tails) == 1 and tails[0][0] is state and tails[0][1] == "Next"
+
+
+def if_chain(node: ast.If) -> tuple[list[ast.If], list[ast.stmt]]:
+    """An if and its elifs, and the statements of the else."""
+    chain = [node]
+    while len(chain[-1].orelse) == 1 and isinstance(chain[-1].orelse[0], ast.If):
+        chain.append(chain[-1].orelse[0])
+    return chain, chain[-1].orelse
 
 
 def makes_state(target: str | None) -> bool:
