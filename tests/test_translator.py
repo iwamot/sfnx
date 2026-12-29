@@ -233,6 +233,42 @@ def test_arithmetic_gives_what_python_gives():
     )
 
 
+def test_a_sum_is_of_two_numbers_two_strings_or_two_lists():
+    operands = {
+        NUMBER: ["n", "i", "0.1", "-2", "len(v)", "(n - i)", "(i + 0.2)"],
+        STRING: ["s", "a", "''", "'日😀'", "str(i)", "(a + 'x')"],
+        ARRAY: ["v", "x", "w", "[]", "[None]", "[[n]]", "[d, s]", "(v + [i])"],
+    }
+    for (kind, lefts), (other, rights) in itertools.product(operands.items(), repeat=2):
+        for left, right in itertools.product(lefts, rights):
+            code = f"{left} + {right}"
+            if kind == other:
+                agrees(ast.BinOp, Translator.add, code)
+                continue
+            node = parsed(code)
+            assert isinstance(node, ast.BinOp)
+            rejects(functools.partial(knowing().add, node), "+ cannot join")
+    for name, kind in {"n": NUMBER, "s": STRING, "v": ARRAY}.items():
+        for code in [f"{name} + {{}}", f"{{}} + {name}"]:
+            takes(ast.BinOp, Translator.add, code, only(kind))
+        # One side of a known type tells what the other is.
+        for code in [f"{name} + {operands[kind][1]}", f"{operands[kind][1]} + {name}"]:
+            agrees(ast.BinOp, Translator.add, code, untyped=name)
+    rejected(
+        ast.BinOp,
+        Translator.add,
+        {
+            "d + d": "+ takes numbers, strings or lists",
+            "t + t": "+ takes numbers, strings or lists",
+            "None + None": "+ takes numbers, strings or lists",
+            "o + o": "o may be ",
+        },
+    )
+    unknown = parsed("n + i")
+    assert isinstance(unknown, ast.BinOp)
+    rejects(functools.partial(knowing("ni").add, unknown), "+ adds numbers, joins")
+
+
 def test_a_number_is_all_an_arithmetic_operand_can_be():
     takes(ast.Name, lambda t, node: t.numeric(node, "-"), "{}", only(NUMBER))
     agrees(ast.Name, lambda t, node: t.numeric(node, "-"), "n")
@@ -316,6 +352,60 @@ def test_a_comparison_gives_what_python_gives():
 def test_a_chain_of_comparisons_gives_what_python_gives():
     for code in ["0 < n < 3", "n == i == 2", "i < n <= i + 9", "-9 <= i < n < 9"]:
         agrees(ast.Compare, Translator.compare, code)
+
+
+def test_the_comparisons_from_one_on_are_joined_as_python_joins_them():
+    def chained(
+        translator: Translator, node: ast.Compare, whole: ast.Compare, first: int
+    ) -> Expr:
+        """The comparisons of whole from the one at first on, which are node."""
+        rights = [translator.expr(operand) for operand in whole.comparators]
+        return translator.chain(whole, first, translator.expr(node.left), rights)
+
+    codes = [
+        "n < i",
+        "-9 <= i < n < 9",
+        "n == i == 2",
+        "n != i != n",
+        "9 > n >= i > -9",
+    ]
+    codes += [
+        "n < i in v",
+        "1 in v != [1] not in w",
+        "i > n is not None",
+        "a <= s < 'b'",
+    ]
+    codes += ["o is None is not True", "'a' in d == d != {}", "n + 1 > i + 2 > n - 3"]
+    for code in codes:
+        whole = parsed(code)
+        assert isinstance(whole, ast.Compare)
+        operands = [whole.left, *whole.comparators]
+        for first in range(len(whole.ops)):
+            rest = ast.Compare(
+                operands[first], whole.ops[first:], operands[first + 1 :]
+            )
+            agrees(
+                ast.Compare,
+                functools.partial(chained, whole=whole, first=first),
+                ast.unparse(rest),
+            )
+
+
+def test_an_operand_between_two_comparisons_is_read_once():
+    # A number read again for the second comparison would pass both at times.
+    for code, always in {
+        "0.5 <= random.random() < 0.5": False,
+        "n < random.random() + n <= n": False,
+        "-1 < random.random() < 1 > random.random() >= 0": True,
+        "0.5 > random.random() >= 0.5 > random.random()": False,
+    }.items():
+        node = parsed(code)
+        assert isinstance(node, ast.Compare)
+        given = knowing()
+        rights = [given.expr(operand) for operand in node.comparators]
+        made = given.chain(node, 0, given.expr(node.left), rights)
+        for _ in range(100):
+            assert testing.evaluate(made.code, {"n": 0}, {}) is always
 
 
 def test_two_values_are_equal_where_python_says_so():
@@ -464,6 +554,30 @@ def test_and_and_or_are_true_where_python_takes_them_for_true():
             agrees(ast.BoolOp, joined, f"{one} {operator} {other}", python=bool)
     for name in VALUES:
         assert knowing().logical(parsed(name)) == knowing().expr(parsed(name))
+
+
+def test_and_and_or_give_the_operand_python_gives():
+    parts = ["n", "s", "v", "w", "d", "o", "p", "t", "None", "[]", "'0'", "[0]"]
+    parts += ["n > 1", "{'a': n}", "(n - i)", "d.get('a')", "(s or None)"]
+    for one, other in itertools.product(parts, repeat=2):
+        for operator in ["and", "or"]:
+            agrees(ast.BoolOp, Translator.boolean, f"{one} {operator} {other}")
+    for picked in itertools.product(["n", "s", "p", "t", "(o and a)"], repeat=3):
+        for operator in [" and ", " or "]:
+            agrees(ast.BoolOp, Translator.boolean, operator.join(picked))
+    # What decides leaves the rest unread, where reading it would fail.
+    for code in ["n and 7 % n", "n == 0 or 7 % n > 1", "not s or int('x' + s)"]:
+        agrees(ast.BoolOp, Translator.boolean, code)
+    for code in [
+        "v and v[0] + 1",
+        "o is not None and o + 1",
+        "o is None or o > 1",
+        "p or []",
+    ]:
+        agrees(ast.BoolOp, Translator.boolean, code)
+    # One test does not tell the truth of a list and of a boolean.
+    agrees(ast.BoolOp, Translator.boolean, "t and v")
+    rejected(ast.BoolOp, Translator.boolean, {"(t and v) or n": "t and v may be "})
 
 
 def test_an_operand_is_read_with_what_the_ones_before_it_prove():
@@ -839,6 +953,44 @@ def test_a_dict_method_gives_what_python_gives():
     )
 
 
+def test_a_key_is_read_or_the_default_is():
+    keys = ["a", "b c", "it's", "`", "日😀", "$x", ""]
+    values: list[object] = [None, False, 0, "", [], {}, [1], [[1]], [None], {"a": 1}]
+    held: list[dict[str, object]] = [{}, {"other": 1}]
+    held += [{key: value} for key in keys for value in values]
+    defaults = [None, "None", "n", "[]", "[n]", "'none'", "d", "d.get('other')"]
+    given = replace(
+        knowing(),
+        bindings={
+            **knowing().bindings,
+            "d": expression("$d", frozenset("d"), type=of(OBJECT), defined=True),
+        },
+    )
+    for key, default in itertools.product(keys, defaults):
+        for named, mapping in itertools.product([repr(key), "a"], ["d", "{**d}"]):
+            arguments = [parsed(code) for code in [named, default] if code]
+            made = given.get(given.expr(parsed(mapping)), arguments)
+            assert made.defined
+            code = f"{mapping}.get({', '.join(map(ast.unparse, arguments))})"
+            for each in held:
+                variables: dict[str, object] = {"d": each, "a": key, "n": 5}
+                scope = dict(variables)
+                exec(f"result = {code}", scope)
+                found = testing.evaluate(made.code, variables, {})
+                assert same(found, scope["result"]), f"{code} {variables}: {found}"
+    # The type is that of a value or of the default.
+    for default, kinds in {"None": {NUMBER, NULL}, "s": {NUMBER, STRING}}.items():
+        for key in ["'a'", "a"]:
+            made = knowing().get(
+                knowing().bindings["d"], [parsed(key), parsed(default)]
+            )
+            assert made.type is not None and made.type.kinds == kinds
+    rejects(
+        lambda: knowing().get(knowing().bindings["d"], [parsed("n")]),
+        "keys are strings",
+    )
+
+
 def test_a_key_that_may_be_missing_is_read_or_nothing_is():
     for key in ["'a'", "a"]:
         made = knowing().got(knowing().bindings["d"], parsed(key))
@@ -993,6 +1145,64 @@ def test_a_datetime_is_the_moment_python_reads():
         assert knowing().datetime_millis(node) is None
         assert knowing().datetime_string(node) is None
         assert knowing().stringified(node) is None
+
+
+def test_strftime_writes_what_python_writes_or_is_rejected():
+    def written(translator: Translator, code: str) -> Expr:
+        node = called(code)
+        assert isinstance(node.func, ast.Attribute)
+        return translator.strftime(node, node.func)
+
+    # Every directive Python documents, those of C89 and those added to them.
+    documented = [*"aAwdbBmyYHIpMSfzZjUWcxX%GuV", ":z"]
+    taken = [*"YymdHMSj%"]
+    texts = ["", "at", " ", "[", "]", "[[Y]]", "'", '"', "\\", "\n", "日😀", "{", "$1"]
+    texts += ["%Y-%m-%dT%H:%M:%SZ", "{%Y", "%%Y", "%%%Y", "Y0001", "[Y0001]"]
+    stamps = ["2024-02-29T00:00:00Z", "2024-12-31T23:59:59Z", "1970-01-01T12:30:05Z"]
+    stamps += [
+        "2000-01-01T09:08:07.999Z",
+        "1999-10-10T10:10:10Z",
+        "2026-03-01T01:00:00Z",
+    ]
+    for template in [*(f"%{name}" for name in taken), *texts]:
+        made = written(knowing(), f"datetime.fromisoformat(s).strftime({template!r})")
+        assert made.type == of(STRING)
+        moved = written(
+            knowing(),
+            "(datetime.fromisoformat(s) + timedelta(days=1, hours=n))"
+            f".strftime({template!r})",
+        )
+        for stamp, n in itertools.product(stamps, [0, 1, -25]):
+            moment = dt.datetime.fromisoformat(stamp)
+            for read, expected in [
+                (made, moment),
+                (moved, moment + dt.timedelta(days=1, hours=n)),
+            ]:
+                found = testing.evaluate(read.code, {"s": stamp, "n": n}, {})
+                assert found == expected.strftime(template), (template, stamp)
+    for name in {*documented} - {*taken}:
+        for template in [f"%{name}", f"%Y %{name}"]:
+            code = f"datetime.now().strftime({template!r})"
+            rejects(functools.partial(written, knowing(), code), "strftime() takes %Y")
+    # The time in UTC, where the text names another time zone.
+    made = written(knowing(), "datetime.fromisoformat(s).strftime('%d %H')")
+    found = testing.evaluate(made.code, {"s": "2026-01-01T08:00:00+09:00"}, {})
+    assert found == "31 23"
+    start = dt.datetime.now(dt.UTC)
+    made = written(knowing(), "datetime.now().strftime('%Y-%m-%dT%H:%M:%S+00:00')")
+    now = testing.evaluate(made.code, {}, {})
+    assert isinstance(now, str)
+    read = dt.datetime.fromisoformat(now)
+    assert start.replace(microsecond=0) <= read <= dt.datetime.now(dt.UTC)
+    for code, text in {
+        "datetime.now().strftime()": "strftime() is written",
+        "datetime.now().strftime('%Y', '%m')": "strftime() is written",
+        "datetime.now().strftime(format='%Y')": "strftime() is written",
+        "datetime.now().strftime(s)": "is a literal string",
+        "datetime.now().strftime(1)": "is a literal string",
+        "s.strftime('%Y')": "strftime() is written",
+    }.items():
+        rejects(functools.partial(written, knowing(), code), text)
 
 
 def test_the_moment_it_is_now_is_read_where_the_expression_is():
@@ -1389,6 +1599,37 @@ def test_the_name_of_a_caught_error_is_read_from_its_output():
         assert testing.evaluate(made.code, {"e": output}, {}) == name
     takes(ast.Call, Translator.error_name, "type({})", lambda kinds: False)
     rejected(ast.Call, Translator.error_name, {"type()": "one argument"})
+
+
+def test_a_written_expression_reads_the_variables_nothing_around_it_binds():
+    # The n of the source is written $n_val, so $n is no variable of its own.
+    given = replace(knowing(), spellings={"n": "n_val"})
+    # What each part reads of the variables, under the names of the source.
+    parts = {
+        "1": set(),
+        "$n_val": {"n"},
+        "$i": {"i"},
+        "$d.a": {"d"},
+        "d.i": set(),
+        "$v[$i > 0]": {"v", "i"},
+        "$sum($v)": {"v"},
+        "$states.context.i": set(),
+    }
+    machine = set(VALUES)
+    for codes in itertools.product(parts, repeat=2):
+        written = f"[{', '.join(codes)}]"
+        reads = set[str]().union(*(parts[code] for code in codes))
+        for size in range(3):
+            for bound in itertools.combinations(["n_val", "i", "v"], size):
+                names = {"n" if name == "n_val" else name for name in bound}
+                found = given.variables(written, [*bound])
+                assert found & machine == reads - names
+                # What a comprehension around it binds hides it as well.
+                inside = replace(given, inner=bound)
+                assert inside.variables(written, []) == found
+    assert "n" not in given.variables("$n", [])
+    assert "n" in knowing().variables("$n", [])
+    assert replace(knowing(), bindings={}).variables("$日本", []) == {"日本"}
 
 
 def test_a_name_of_sfnx_is_imported_before_it_is_used():
