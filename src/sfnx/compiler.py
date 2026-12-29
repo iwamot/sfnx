@@ -964,12 +964,6 @@ class Scope:
             self.fail(node)
         elif isinstance(node, ast.Try):
             self.attempt(node)
-        elif isinstance(node, ast.Assert):
-            raise CompileError(
-                "assert is not compiled; write the check as "
-                "if not ...: raise OrderFailed(...)",
-                node,
-            )
         elif isinstance(node, ast.Expr) and self.called(node.value, "wait"):
             assert isinstance(node.value, ast.Call)
             self.wait(node.value)
@@ -993,14 +987,7 @@ class Scope:
                 and isinstance(node.value.func, ast.Name)
             ):
                 self.translator.check_import(node.value.func)
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                advice = changing_call(node.value, self.parameters)
-                if advice is not None:
-                    raise CompileError(advice, node)
-            name = type(node).__name__
-            raise CompileError(
-                STATEMENTS.get(name, f"{name} statements are not supported"), node
-            )
+            raise CompileError(unsupported(node, self.parameters), node)
 
     def augment(self, node: ast.AugAssign) -> None:
         """x += v as x = x + v, a list's included: xs += [x] assigns xs the
@@ -1168,92 +1155,32 @@ class Scope:
                 call,
             )
         function = self.functions.get(name) or self.module.functions[name]
-        if function.decorator_list:
-            raise CompileError(
-                f"{name}() has decorators, and a function called directly takes "
-                "none; remove them",
-                call,
-            )
         if any(frame.name == name for frame in self.expansions):
             raise CompileError(
                 f"{name}() calls itself, and its body would be written here "
                 "without end; write the repetition as a loop",
                 call,
             )
-        arguments = function.args
-        if (
-            arguments.posonlyargs
-            or arguments.vararg
-            or arguments.kwonlyargs
-            or arguments.kwarg
-        ):
-            raise CompileError(
-                f"a function called directly takes plain parameters, with or "
-                f"without defaults; {name} has others",
-                function,
-            )
-        nested = next(
-            (
-                n
-                for n in ast.walk(function)
-                if n is not function and isinstance(n, ast.FunctionDef)
-            ),
-            None,
-        )
-        if nested is not None:
-            raise CompileError(
-                f"{nested.name} is defined inside {name}, which is called "
-                f"directly; define it outside {name}",
-                nested,
-            )
+        check_plain(function, call)
         if name not in self.functions:
             # A function of the module reads the module's names, not this
-            # scope's variables, and so do its defaults.
-            defaults = {
-                n.id
-                for default in function.args.defaults
-                for n in ast.walk(default)
-                if isinstance(n, ast.Name)
-            }
-            for read in sorted(global_names(function) | defaults):
-                if read in bindings or read in self.assigned:
-                    raise CompileError(
-                        f"{name}() reads {read} of the module, and {read} is a "
-                        "variable here too; rename the variable",
-                        call,
-                    )
+            # scope's variables.
+            clashing = module_reads(function) & (bindings.keys() | self.assigned)
+            if clashing:
+                read = min(clashing)
+                raise CompileError(
+                    f"{name}() reads {read} of the module, and {read} is a "
+                    "variable here too; rename the variable",
+                    call,
+                )
         return function
 
     def written_arguments(
         self, function: ast.FunctionDef, call: ast.Call
     ) -> dict[str, ast.expr]:
-        """The argument written for each parameter, or its default."""
-        name = function.name
-        parameters = [p.arg for p in function.args.args]
-        if len(call.args) > len(parameters):
-            raise CompileError(
-                f"{name}() takes {len(parameters)} arguments",
-                call.args[len(parameters)],
-            )
-        written = dict(zip(parameters, call.args, strict=False))
-        for keyword in call.keywords:
-            if keyword.arg is None or keyword.arg not in parameters:
-                raise CompileError(
-                    f"{name}() has no parameter "
-                    f"{'to unpack into' if keyword.arg is None else keyword.arg}",
-                    keyword,
-                )
-            if keyword.arg in written:
-                raise CompileError(f"{keyword.arg} is given twice to {name}()", keyword)
-            written[keyword.arg] = keyword.value
-        defaults = function.args.defaults
-        for parameter, default in zip(
-            parameters[len(parameters) - len(defaults) :], defaults, strict=True
-        ):
-            written.setdefault(parameter, default)
-        for parameter in parameters:
-            if parameter not in written:
-                raise CompileError(f"{name}() needs {parameter}", call)
+        """The argument written for each parameter, or its default, none of
+        which adds states."""
+        written = given_arguments(function, call)
         for argument in written.values():
             made = next(
                 (
@@ -1266,8 +1193,8 @@ class Scope:
             if made is not None:
                 assert isinstance(made, ast.Call)
                 raise CompileError(
-                    f"{name}() takes values; call {ast.unparse(made.func)}() on a "
-                    "line of its own first and pass its result",
+                    f"{function.name}() takes values; call "
+                    f"{ast.unparse(made.func)}() on a line of its own first and pass its result",
                     made,
                 )
         return written
@@ -2237,30 +2164,17 @@ class Scope:
             found[keyword.arg] = keyword.value
         return found
 
-    def count_option(
-        self,
-        translator: Translator,
-        node: ast.expr,
-        name: str,
-        high: int | None = None,
-    ) -> object:
-        """A whole-number field that may also be an expression."""
-        value = translator.expr(node)
-        if isinstance(value.template, (int, float)) and not isinstance(
-            value.template, bool
-        ):
-            if not (
-                isinstance(value.template, int)
-                and value.template >= 0
-                and (high is None or value.template <= high)
-            ):
-                limit = f" to {high}" if high is not None else " or more"
-                raise CompileError(f"{name} is a whole number from 0{limit}", node)
-        elif value.type is not None and value.type.kinds != {NUMBER}:
-            raise CompileError(
-                f"{name} is a number, not {article(value.type.describe())}", node
-            )
-        return value
+    def counts(
+        self, translator: Translator, found: dict[str, ast.expr]
+    ) -> dict[str, object]:
+        """The fields of a Map for the counts among the options of its call."""
+        fields: dict[str, object] = {}
+        for name, (field_name, high) in COUNTS.items():
+            if name in found:
+                value = translator.expr(found[name])
+                check_count(name, value, high, found[name])
+                fields[field_name] = value
+        return fields
 
     def inline_map_state(
         self, translator: Translator, node: ast.Call
@@ -2286,13 +2200,7 @@ class Scope:
                 function,
             )
         items = translator.expr(node.args[1])
-        if items.type is not None and ARRAY not in items.type.kinds:
-            raise CompileError(
-                f"{ast.unparse(node.args[1])} is {article(items.type.describe())}; "
-                "inline_map takes a list",
-                node.args[1],
-            )
-        item_type = items.type.items if items.type else None
+        item_type = item_type_of("inline_map", items, node.args[1])
         sources = ["$states.context.Map.Item.Value", "$states.context.Map.Item.Index"]
         kinds = [item_type, of(NUMBER)]
         selector = {
@@ -2323,10 +2231,7 @@ class Scope:
             processor, returned = self.processor(function, local, declared, None)
         state: dict[str, object] = {"Type": "Map", "Items": items}
         state["ItemSelector"] = selector
-        if "max_concurrency" in found:
-            state["MaxConcurrency"] = self.count_option(
-                translator, found["max_concurrency"], "max_concurrency"
-            )
+        state |= self.counts(translator, found)
         state["ItemProcessor"] = {"ProcessorConfig": {"Mode": "INLINE"}, **processor}
         return state, of(ARRAY, items=joined(returned))
 
@@ -2405,18 +2310,7 @@ class Scope:
                 "retry",
             },
         )
-        if not 1 <= len(node.args) <= 2:
-            raise CompileError(
-                "distributed_map takes the function, and the items unless "
-                "source= reads them: distributed_map(charge, orders)",
-                node,
-            )
-        if (len(node.args) == 2) == ("source" in found):
-            raise CompileError(
-                "give the items either as the second argument or as source=, "
-                "not both or neither",
-                node,
-            )
+        items_node = written_items(node, "source" in found)
         function, _ = self.resolve(node.args[0], "distributed_map")
         # The parameters are the names in args=.
         function = self.own_names(
@@ -2443,15 +2337,9 @@ class Scope:
             self.labels.add(text)
             state["Label"] = text
         item_type: Type | None = None
-        if len(node.args) == 2:
-            items = translator.expr(node.args[1])
-            if items.type is not None and not {ARRAY, OBJECT} & items.type.kinds:
-                raise CompileError(
-                    f"{ast.unparse(node.args[1])} is {article(items.type.describe())}; "
-                    "distributed_map takes a list or a dict",
-                    node.args[1],
-                )
-            item_type = items.type.items if items.type else None
+        if items_node is not None:
+            items = translator.expr(items_node)
+            item_type = item_type_of("distributed_map", items, items_node)
             state["Items"] = items
         else:
             state["ItemReader"] = self.literal_dict(
@@ -2461,8 +2349,6 @@ class Scope:
                 {"Resource", "ReaderConfig", "Arguments"},
                 {"Resource"},
             )
-        read = expression("$states.context.Execution.Input")
-        bindings: dict[str, Expr] = {}
         if "batch" in found:
             batcher = self.literal_dict(
                 translator,
@@ -2479,27 +2365,13 @@ class Scope:
             if arguments:
                 batcher["BatchInput"] = arguments
             state["ItemBatcher"] = batcher
-            bindings[parameters[0]] = replace(
-                step(read, "Items"), type=of(ARRAY, items=item_type)
-            )
-            for name in parameters[1:]:
-                bindings[name] = step(step(read, "BatchInput"), name)
         else:
             selector: dict[str, object] = {
                 parameters[0]: expression("$states.context.Map.Item.Value"),
                 **arguments,
             }
             state["ItemSelector"] = selector
-            # A field of the ItemSelector that is undefined fails the Map
-            # (measured on an inline map, whose ItemSelector is the same
-            # field), so each child's input holds every parameter.
-            given = {
-                name: replace(step(read, name), defined=True, total=True)
-                for name in parameters
-            }
-            bindings[parameters[0]] = replace(given[parameters[0]], type=item_type)
-            for name in parameters[1:]:
-                bindings[name] = given[name]
+        bindings = child_reads(parameters, item_type, "batch" in found)
         for parameter in function.args.args:
             self.check_variable(parameter.arg, parameter)
             declared = annotate(parameter.annotation, self.module)
@@ -2507,26 +2379,8 @@ class Scope:
                 bindings[parameter.arg] = replace(
                     bindings[parameter.arg], type=declared
                 )
-        for name, field_name, high in (
-            ("max_concurrency", "MaxConcurrency", None),
-            ("tolerated_failure_count", "ToleratedFailureCount", None),
-            ("tolerated_failure_percentage", "ToleratedFailurePercentage", 100),
-        ):
-            if name in found:
-                state[field_name] = self.count_option(
-                    translator, found[name], name, high
-                )
-        execution = found.get("execution_type")
-        execution_type = "STANDARD"
-        if execution is not None:
-            if not (
-                isinstance(execution, ast.Constant)
-                and execution.value in {"STANDARD", "EXPRESS"}
-            ):
-                raise CompileError(
-                    'execution_type is "STANDARD" or "EXPRESS"', execution
-                )
-            execution_type = execution.value
+        state |= self.counts(translator, found)
+        execution_type = execution_type_of(found.get("execution_type"))
         scope = self.child(function, False, bindings, set())
         scope.translator = replace(
             scope.translator,
@@ -2585,19 +2439,13 @@ class Scope:
             # Raise what was caught again, unless a try around it would catch
             # that in Python.
             handling = self.handling[-1]
-            for handlers in self.tries:
-                for handler in handlers:
-                    if (
-                        EVERYTHING in handling.errors
-                        or EVERYTHING in handler.errors
-                        or set(handling.errors) & set(handler.errors)
-                    ):
-                        raise CompileError(
-                            "raise ends the execution with a Fail state, which the "
-                            "except around it does not catch; handle the error in "
-                            "this clause instead",
-                            node,
-                        )
+            if caught_around(handling.errors, self.tries):
+                raise CompileError(
+                    "raise ends the execution with a Fail state, which the "
+                    "except around it does not catch; handle the error in "
+                    "this clause instead",
+                    node,
+                )
             # The Catch assigned the error under the variable's spelling.
             assert handling.variable is not None
             caught_error = self.spelling(handling.variable)
@@ -2610,24 +2458,16 @@ class Scope:
             self.add("raise", state, node)
             return
         # A Fail has no chained cause, so `from ...` changes nothing in ASL.
-        exception = node.exc
-        arguments: list[ast.expr] = []
-        if isinstance(exception, ast.Call):
-            if len(exception.args) > 1 or exception.keywords:
-                raise CompileError(
-                    'pass one message: raise OrderFailed("...")', exception
-                )
-            arguments = exception.args
-            exception = exception.func
+        exception, message = error_and_message(node.exc)
         error = raised(self.translator.holds(exception), self.module)
         handler = self.catcher_of(error)
         if handler is not None:
-            self.divert(handler, error, arguments, node)
+            self.divert(handler, error, message, node)
             return
         state: dict[str, object] = {"Type": "Fail", "Error": error}
-        cause = self.translator.expr(arguments[0]) if arguments else None
+        cause = None if message is None else self.translator.expr(message)
         origins = None
-        read = self.raise_pending(arguments[0] if arguments else None)
+        read = self.raise_pending(message)
         if read is not False:
             cause, origins = read
         if cause is not None:
@@ -2675,7 +2515,7 @@ class Scope:
         return None
 
     def divert(
-        self, handler: Handler, error: str, arguments: list[ast.expr], node: ast.Raise
+        self, handler: Handler, error: str, message: ast.expr | None, node: ast.Raise
     ) -> None:
         """A raise the except clause around it catches, as a way into the
         clause instead of a Fail, which no Catch takes. The clause's variable
@@ -2686,8 +2526,8 @@ class Scope:
         if handler.variable is not None:
             made: list[ast.expr] = []
             cause: ast.expr = ast.Constant("")
-            if arguments:
-                cause = arguments[0]
+            if message is not None:
+                cause = message
                 known = self.translator.expr(cause).type
                 if known is None or known.kinds != {STRING}:
                     function = ast.Name("str", ast.Load())
@@ -3401,51 +3241,16 @@ class Scope:
 
     def wait(self, node: ast.Call) -> None:
         self.flush()
-        until = [k for k in node.keywords if k.arg == "until"]
-        if node.args and not node.keywords and len(node.args) == 1:
-            value = self.translator.expr(node.args[0])
-            seconds = value.template
-            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
-                if not (isinstance(seconds, int) and 0 <= seconds <= MAX_WAIT):
-                    raise CompileError(
-                        f"Wait takes whole seconds from 0 to {MAX_WAIT:,}: wait(10)",
-                        node.args[0],
-                    )
-            elif value.type is not None and value.type.kinds != {NUMBER}:
-                raise CompileError(
-                    f"{ast.unparse(node.args[0])} is {article(value.type.describe())}; "
-                    "wait takes seconds, or a timestamp as until=",
-                    node.args[0],
-                )
-            field = {"Seconds": value}
-        elif until and len(node.keywords) == 1 and not node.args:
-            # A datetime is written as the timestamp text Timestamp takes.
-            moment = self.translator.datetime_string(until[0].value)
-            value = moment or self.translator.expr(until[0].value)
-            literal_timestamp = until[0].value
-            if isinstance(literal_timestamp, ast.Constant) and isinstance(
-                literal_timestamp.value, str
-            ):
-                if not TIMESTAMP.fullmatch(literal_timestamp.value):
-                    raise CompileError(
-                        "Wait timestamps are UTC with T and Z: "
-                        'wait(until="2026-09-13T01:59:00Z")',
-                        until[0].value,
-                    )
-            elif value.type is not None and value.type.kinds != {STRING}:
-                raise CompileError(
-                    f"{ast.unparse(until[0].value)} is {article(value.type.describe())}; "
-                    "until takes a timestamp string",
-                    until[0].value,
-                )
-            field = {"Timestamp": value}
+        field_name, written = waiting(node)
+        if field_name == "Seconds":
+            value = self.translator.expr(written)
+            check_seconds(value, written)
         else:
-            raise CompileError(
-                "wait takes seconds or until=: wait(10) or "
-                'wait(until=input["resumeAt"])',
-                node,
-            )
-        state: dict[str, object] = {"Type": "Wait", **field}
+            # A datetime is written as the timestamp text Timestamp takes.
+            moment = self.translator.datetime_string(written)
+            value = moment or self.translator.expr(written)
+            check_timestamp(value, written)
+        state: dict[str, object] = {"Type": "Wait", field_name: value}
         self.add("wait", state, node)
 
 
@@ -3458,6 +3263,8 @@ UNPACKED = {
 
 # What to write instead of the statements the language leaves out, by node.
 STATEMENTS = {
+    "Assert": "assert is not compiled; write the check as "
+    "if not ...: raise OrderFailed(...)",
     "With": "with is not supported; Step Functions has nothing to open or close, "
     "so write the body without it",
     "AsyncWith": "async with is not supported; write the body without it",
@@ -3487,6 +3294,24 @@ STATEMENTS = {
 LIST_CHANGES = frozenset({"append", "extend", "insert", "remove", "sort", "reverse"})
 DICT_CHANGES = frozenset({"update", "setdefault", "popitem"})
 BOTH_CHANGES = frozenset({"pop", "clear"})
+
+# The options of the maps that are counts, with the field each sets and the
+# highest it takes, None where it has no limit.
+COUNTS = {
+    "max_concurrency": ("MaxConcurrency", None),
+    "tolerated_failure_count": ("ToleratedFailureCount", None),
+    "tolerated_failure_percentage": ("ToleratedFailurePercentage", 100),
+}
+
+
+def unsupported(node: ast.stmt, parameters: Iterable[str]) -> str:
+    """What to write instead of a statement that is not compiled."""
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        advice = changing_call(node.value, parameters)
+        if advice is not None:
+            return advice
+    name = type(node).__name__
+    return STATEMENTS.get(name, f"{name} statements are not supported")
 
 
 def appending(node: ast.stmt | None) -> tuple[ast.Name, ast.expr] | None:
@@ -3622,6 +3447,157 @@ def label(node: ast.expr) -> str:
             node,
         )
     return text
+
+
+def written_items(node: ast.Call, sourced: bool) -> ast.expr | None:
+    """The items distributed_map is given as its second argument, or None
+    where its source= reads them, which sourced says it has."""
+    if not 1 <= len(node.args) <= 2:
+        raise CompileError(
+            "distributed_map takes the function, and the items unless "
+            "source= reads them: distributed_map(charge, orders)",
+            node,
+        )
+    items = node.args[1] if len(node.args) == 2 else None
+    if (items is not None) == sourced:
+        raise CompileError(
+            "give the items either as the second argument or as source=, "
+            "not both or neither",
+            node,
+        )
+    return items
+
+
+def item_type_of(name: str, items: Expr, node: ast.expr) -> Type | None:
+    """The type of each of the items a map is given, as far as it is known;
+    items that cannot be what the map called name runs over are refused."""
+    if items.type is None:
+        return None
+    takes, said = {
+        "inline_map": ({ARRAY}, "a list"),
+        "distributed_map": ({ARRAY, OBJECT}, "a list or a dict"),
+    }[name]
+    if not takes & items.type.kinds:
+        raise CompileError(
+            f"{ast.unparse(node)} is {article(items.type.describe())}; "
+            f"{name} takes {said}",
+            node,
+        )
+    return items.type.items
+
+
+def child_reads(
+    parameters: list[str], item_type: Type | None, batched: bool
+) -> dict[str, Expr]:
+    """What each parameter of the function of a distributed map reads in the
+    input of a child execution: the item, or the items of a batch, and then
+    the arguments every child gets, which a batch holds apart."""
+    read = expression("$states.context.Execution.Input")
+    first, *others = parameters
+    if batched:
+        items = replace(step(read, "Items"), type=of(ARRAY, items=item_type))
+        shared = step(read, "BatchInput")
+        return {first: items, **{name: step(shared, name) for name in others}}
+    # A field of the ItemSelector that is undefined fails the Map (measured on
+    # an inline map, whose ItemSelector is the same field), so each child's
+    # input holds every parameter.
+    given = {
+        name: replace(step(read, name), defined=True, total=True) for name in parameters
+    }
+    return {**given, first: replace(given[first], type=item_type)}
+
+
+def check_count(name: str, value: Expr, high: int | None, node: ast.expr) -> None:
+    """A count is a whole number up to high, or an expression that may give a
+    number."""
+    count = value.template
+    if isinstance(count, (int, float)) and not isinstance(count, bool):
+        if not (
+            isinstance(count, int) and count >= 0 and (high is None or count <= high)
+        ):
+            limit = f" to {high}" if high is not None else " or more"
+            raise CompileError(f"{name} is a whole number from 0{limit}", node)
+    elif value.type is not None and value.type.kinds != {NUMBER}:
+        raise CompileError(
+            f"{name} is a number, not {article(value.type.describe())}", node
+        )
+
+
+def execution_type_of(node: ast.expr | None) -> str:
+    """The type of the child executions, STANDARD unless one is written."""
+    if node is None:
+        return "STANDARD"
+    for kind in ("STANDARD", "EXPRESS"):
+        if isinstance(node, ast.Constant) and node.value == kind:
+            return kind
+    raise CompileError('execution_type is "STANDARD" or "EXPRESS"', node)
+
+
+def waiting(node: ast.Call) -> tuple[Literal["Seconds", "Timestamp"], ast.expr]:
+    """The field of a Wait that a call of wait() sets, and what is written for
+    it."""
+    if len(node.args) == 1 and not node.keywords:
+        return "Seconds", node.args[0]
+    if not node.args and [k.arg for k in node.keywords] == ["until"]:
+        return "Timestamp", node.keywords[0].value
+    raise CompileError(
+        'wait takes seconds or until=: wait(10) or wait(until=input["resumeAt"])',
+        node,
+    )
+
+
+def check_seconds(value: Expr, node: ast.expr) -> None:
+    """The seconds of a Wait are a whole number it takes, or an expression
+    that may give a number."""
+    seconds = value.template
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        if not (isinstance(seconds, int) and 0 <= seconds <= MAX_WAIT):
+            raise CompileError(
+                f"Wait takes whole seconds from 0 to {MAX_WAIT:,}: wait(10)", node
+            )
+    elif value.type is not None and value.type.kinds != {NUMBER}:
+        raise CompileError(
+            f"{ast.unparse(node)} is {article(value.type.describe())}; "
+            "wait takes seconds, or a timestamp as until=",
+            node,
+        )
+
+
+def check_timestamp(value: Expr, node: ast.expr) -> None:
+    """The timestamp of a Wait is one it takes where the call writes it out,
+    or an expression that may give a string."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if not TIMESTAMP.fullmatch(node.value):
+            raise CompileError(
+                "Wait timestamps are UTC with T and Z: "
+                'wait(until="2026-09-13T01:59:00Z")',
+                node,
+            )
+    elif value.type is not None and value.type.kinds != {STRING}:
+        raise CompileError(
+            f"{ast.unparse(node)} is {article(value.type.describe())}; "
+            "until takes a timestamp string",
+            node,
+        )
+
+
+def error_and_message(exception: ast.expr) -> tuple[ast.expr, ast.expr | None]:
+    """The class a raise names, and the message it gives it, if any."""
+    if not isinstance(exception, ast.Call):
+        return exception, None
+    if len(exception.args) > 1 or exception.keywords:
+        raise CompileError('pass one message: raise OrderFailed("...")', exception)
+    return exception.func, exception.args[0] if exception.args else None
+
+
+def caught_around(errors: list[str], tries: list[list[Handler]]) -> bool:
+    """Whether a clause of the try statements around an except clause may
+    catch, in Python, what that clause raises again, one of errors."""
+    return any(
+        EVERYTHING in (*errors, *handler.errors) or set(errors) & set(handler.errors)
+        for handlers in tries
+        for handler in handlers
+    )
 
 
 def makes_state(target: str | None) -> bool:
@@ -3825,6 +3801,81 @@ def only_return(function: ast.FunctionDef) -> ast.expr | None:
     if len(body) == 1 and isinstance(body[0], ast.Return):
         return body[0].value
     return None
+
+
+def check_plain(function: ast.FunctionDef, call: ast.Call) -> None:
+    """A function called directly has plain parameters, no decorators and no
+    function inside it, so that its body can be compiled in place of the
+    call."""
+    name = function.name
+    if function.decorator_list:
+        raise CompileError(
+            f"{name}() has decorators, and a function called directly takes "
+            "none; remove them",
+            call,
+        )
+    arguments = function.args
+    if (
+        arguments.posonlyargs
+        or arguments.vararg
+        or arguments.kwonlyargs
+        or arguments.kwarg
+    ):
+        raise CompileError(
+            f"a function called directly takes plain parameters, with or "
+            f"without defaults; {name} has others",
+            function,
+        )
+    for node in ast.walk(function):
+        if node is not function and isinstance(node, ast.FunctionDef):
+            raise CompileError(
+                f"{node.name} is defined inside {name}, which is called "
+                f"directly; define it outside {name}",
+                node,
+            )
+
+
+def given_arguments(function: ast.FunctionDef, call: ast.Call) -> dict[str, ast.expr]:
+    """What a call gives each parameter of a function of plain parameters, as
+    Python matches them: by position, by keyword, or by default."""
+    name = function.name
+    parameters = [p.arg for p in function.args.args]
+    if len(call.args) > len(parameters):
+        raise CompileError(
+            f"{name}() takes {len(parameters)} arguments",
+            call.args[len(parameters)],
+        )
+    written = dict(zip(parameters, call.args, strict=False))
+    for keyword in call.keywords:
+        if keyword.arg is None or keyword.arg not in parameters:
+            raise CompileError(
+                f"{name}() has no parameter "
+                f"{'to unpack into' if keyword.arg is None else keyword.arg}",
+                keyword,
+            )
+        if keyword.arg in written:
+            raise CompileError(f"{keyword.arg} is given twice to {name}()", keyword)
+        written[keyword.arg] = keyword.value
+    defaults = function.args.defaults
+    for parameter, default in zip(
+        parameters[len(parameters) - len(defaults) :], defaults, strict=True
+    ):
+        written.setdefault(parameter, default)
+    for parameter in parameters:
+        if parameter not in written:
+            raise CompileError(f"{name}() needs {parameter}", call)
+    return written
+
+
+def module_reads(function: ast.FunctionDef) -> set[str]:
+    """The names a function of the module may read from it, in its body or in
+    the defaults of its parameters."""
+    return global_names(function) | {
+        node.id
+        for default in function.args.defaults
+        for node in ast.walk(default)
+        if isinstance(node, ast.Name)
+    }
 
 
 def global_names(function: ast.FunctionDef) -> set[str]:

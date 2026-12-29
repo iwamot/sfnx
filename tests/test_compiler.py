@@ -16,6 +16,7 @@ import pytest
 from sfnx import testing
 from sfnx.compiler import (
     INITIAL,
+    MAX_WAIT,
     STATE_CALLS,
     UNKNOWN,
     Draft,
@@ -34,9 +35,15 @@ from sfnx.compiler import (
     bound_in,
     bound_once,
     branches,
+    caught_around,
     caught_reads,
     changes_of,
     changing_call,
+    check_count,
+    check_plain,
+    check_seconds,
+    check_timestamp,
+    child_reads,
     composed,
     conditional_assignment,
     defined_functions,
@@ -46,14 +53,18 @@ from sfnx.compiler import (
     emitted,
     ended,
     ends_as_it_returns,
+    error_and_message,
     evaluated_on_each_way,
     excepted,
+    execution_type_of,
     flags,
     from_asl,
+    given_arguments,
     global_names,
     in_place_of,
     is_machine,
     is_range,
+    item_type_of,
     joined,
     kept,
     label,
@@ -67,6 +78,7 @@ from sfnx.compiler import (
     marking,
     miscaught,
     misread,
+    module_reads,
     narrow,
     new_value,
     note_reads,
@@ -96,11 +108,15 @@ from sfnx.compiler import (
     starting,
     stored,
     traced,
+    unsupported,
+    waiting,
     way_assign,
+    written_items,
 )
 from sfnx.diagnostics import CompileError
+from sfnx.errors import EVERYTHING
 from sfnx.expressions import Expr, expression, literal
-from sfnx.jsontypes import NUMBER, STRING, of
+from sfnx.jsontypes import ARRAY, BOOLEAN, NULL, NUMBER, OBJECT, STRING, of, union
 from sfnx.legality import BLANKET, PROOF, Reject, expressions_in
 from sfnx.module import module
 from tests.machines import INPUT, drafted, machine
@@ -270,6 +286,33 @@ def test_a_change_in_place_is_answered_with_the_line_to_write():
         assert changing_call(called(code), []) is None
 
 
+def test_a_statement_that_is_not_compiled_is_answered_with_what_to_write():
+    for code, answer in {
+        "assert x": "if not ...: raise",
+        "with x: pass": "write the body without it",
+        "match x:\n    case 1: pass": "write if / elif / else",
+        "global x": "return the value",
+        "import x": "at the top of the module",
+        "from x import y": "at the top of the module",
+        "del x": "assign it another value",
+        "class A: pass": "at the top of the module",
+        "async def f(): pass": "write def",
+        "try: pass\nexcept* E: pass": "write except",
+        "type A = int": "annotate the values",
+        "x + 1": "assign it or remove the line",
+        "f(x)": "assign it or remove the line",
+        "print(x)": "remove the line",
+        "xs.append(1)": "write xs = xs + [1]",
+        "xs.pop()": "assign it to xs",
+    }.items():
+        assert answer in unsupported(body(code)[0], [])
+    # The input cannot be assigned.
+    assert "write items = xs + [1]" in unsupported(body("xs.append(1)")[0], ["xs"])
+    # One of a later Python has no answer of its own.
+    later = type("Later", (ast.stmt,), {})
+    assert unsupported(later(), []) == "Later statements are not supported"
+
+
 def test_a_label_is_short_and_of_plain_characters():
     for text in ["a", "a-b_c.d", "é", "x" * 40, "(a)", "a=b/c@d!'"]:
         assert label(parsed(repr(text))) == text
@@ -278,6 +321,177 @@ def test_a_label_is_short_and_of_plain_characters():
         rejects(lambda t=text: label(parsed(repr(t))), "label is 1 to 40 characters")
     for code in ["x", "1", "f'{x}'"]:
         rejects(lambda c=code: label(parsed(c)), "label is a literal string")
+
+
+def test_a_distributed_map_is_given_its_items_in_one_of_two_places():
+    for size, sourced in itertools.product(range(4), [False, True]):
+        code = f"m({', '.join(['f', 'xs', 'ys'][:size])})"
+        if size not in {1, 2}:
+            rejects(lambda c=code, s=sourced: written_items(called(c), s), "takes the")
+        elif (size == 2) is sourced:
+            rejects(lambda c=code, s=sourced: written_items(called(c), s), "either as")
+        else:
+            items = written_items(called(code), sourced)
+            assert (items and ast.unparse(items)) == (None if sourced else "xs")
+
+
+def test_items_are_refused_only_where_no_value_of_their_type_is_run_over():
+    node = parsed("order['lines']")
+    numbers = of(ARRAY, items=of(NUMBER))
+    for name, runs_over in {
+        "inline_map": {ARRAY},
+        "distributed_map": {ARRAY, OBJECT},
+    }.items():
+        assert item_type_of(name, expression("$x"), node) is None
+        for one, other in itertools.product(
+            [numbers, of(ARRAY), of(OBJECT), of(STRING), of(NULL)], repeat=2
+        ):
+            kind = union(one, other)
+            assert kind is not None
+            items = expression("$x", type=kind)
+            if kind.kinds & runs_over:
+                assert item_type_of(name, items, node) == kind.items
+            else:
+                rejects(
+                    lambda n=name, i=items: item_type_of(n, i, node),
+                    "order['lines'] is ",
+                )
+    assert item_type_of("inline_map", expression("$x", type=numbers), node) == of(
+        NUMBER
+    )
+
+
+def test_a_child_execution_reads_each_parameter_where_its_input_holds_it():
+    values: dict[str, object] = {"order": {"id": 1}, "rate": 0.5, "Items": "x"}
+    for size, batched in itertools.product(range(1, 4), [False, True]):
+        for names in itertools.permutations(values, size):
+            first, *others = names
+            shared = {name: values[name] for name in others}
+            held = [values[first], values[first]] if batched else values[first]
+            given = (
+                {"Items": held, "BatchInput": shared}
+                if batched
+                else {first: held, **shared}
+            )
+            states = {"context": {"Execution": {"Input": given}}}
+            found = child_reads(list(names), of(OBJECT), batched)
+            assert {
+                name: testing.evaluate(read.code, {}, states)
+                for name, read in found.items()
+            } == {first: held, **shared}
+            assert found[first].type == (
+                of(ARRAY, items=of(OBJECT)) if batched else of(OBJECT)
+            )
+            # Only what the ItemSelector gives is known to be there.
+            for read in found.values():
+                assert (read.defined and read.total) is not batched
+
+
+def test_a_count_is_a_whole_number_within_its_limit_or_may_be_a_number():
+    node = parsed("x")
+    for value, high in itertools.product([0, 1, 99, 100], [None, 100]):
+        check_count("n", literal(value), high, node)
+    check_count("n", literal(101), None, node)
+    rejects(lambda: check_count("n", literal(101), 100, node), "from 0 to 100")
+    for value, (high, said) in itertools.product(
+        [-1, 1.5, 1.0], [(None, "from 0 or more"), (100, "from 0 to 100")]
+    ):
+        rejects(
+            lambda v=value, h=high: check_count("n", literal(v), h, node),
+            f"n is a whole number {said}",
+        )
+    for kind in [None, of(NUMBER)]:
+        check_count("n", expression("$x", type=kind), 100, node)
+    for value in [literal(True), literal("1"), expression("$x", type=of(ARRAY))]:
+        rejects(lambda v=value: check_count("n", v, 100, node), "n is a number, not ")
+
+
+def test_a_child_execution_is_standard_unless_a_type_is_written():
+    assert execution_type_of(None) == "STANDARD"
+    for kind in ["STANDARD", "EXPRESS"]:
+        assert execution_type_of(parsed(repr(kind))) == kind
+    for code in ["'standard'", "''", "1", "None", "STANDARD", "f'EXPRESS'"]:
+        rejects(lambda c=code: execution_type_of(parsed(c)), '"STANDARD" or "EXPRESS"')
+
+
+def test_a_wait_takes_seconds_or_a_timestamp_and_nothing_with_it():
+    places = [[], ["10"], ["10", "20"]]
+    names = [[], ["until=t"], ["seconds=1"], ["until=t", "seconds=1"], ["**d"]]
+    takes = {"wait(10)": ("Seconds", "10"), "wait(until=t)": ("Timestamp", "t")}
+    for given, named in itertools.product(places, names):
+        code = f"wait({', '.join([*given, *named])})"
+        if code in takes:
+            field, written = waiting(called(code))
+            assert (field, ast.unparse(written)) == takes[code]
+        else:
+            rejects(lambda c=code: waiting(called(c)), "wait takes seconds or until=")
+
+
+def test_the_seconds_of_a_wait_are_whole_and_within_what_it_takes():
+    node = parsed("order['delay']")
+    for value in [0, 1, MAX_WAIT]:
+        check_seconds(literal(value), node)
+    for value in [-1, 0.5, 10.0, MAX_WAIT + 1]:
+        rejects(lambda v=value: check_seconds(literal(v), node), "whole seconds")
+    for kind in [None, of(NUMBER)]:
+        check_seconds(expression("$x", type=kind), node)
+    for value in [literal(True), literal("10"), expression("$x", type=of(BOOLEAN))]:
+        rejects(lambda v=value: check_seconds(v, node), "order['delay'] is ")
+
+
+def test_a_timestamp_written_in_a_wait_is_in_utc():
+    dates, times = ["2026-09-13", "2026-9-13"], ["01:59:00", "01:59:00.5", "01:59"]
+    for date, between, time, zone in itertools.product(
+        dates, "Tt ", times, ["Z", "z", "", "+09:00"]
+    ):
+        moment = f"{date}{between}{time}{zone}"
+        good = date == dates[0] and time in times[:2] and between + zone == "TZ"
+        node = parsed(repr(moment))
+        if good:
+            check_timestamp(literal(moment), node)
+        else:
+            rejects(
+                lambda n=node, m=moment: check_timestamp(literal(m), n),
+                "UTC with T and Z",
+            )
+    node = parsed("order['at']")
+    for kind in [None, of(STRING)]:
+        check_timestamp(expression("$x", type=kind), node)
+    for value in [literal(10), expression("$x", type=of(ARRAY))]:
+        rejects(lambda v=value: check_timestamp(v, node), "order['at'] is ")
+
+
+def test_a_raise_names_a_class_and_may_give_it_one_message():
+    for name in ["Failed", "errors.Failed", "aws.sdk.s3.errors.NoSuchKey"]:
+        for arguments, expected in {
+            "": None,
+            "()": None,
+            "('no')": "'no'",
+            "(f(x))": "f(x)",
+        }.items():
+            error, message = error_and_message(parsed(name + arguments))
+            assert ast.unparse(error) == name
+            assert (message and ast.unparse(message)) == expected
+        for arguments in ["(1, 2)", "(message='no')", "('no', code=1)", "(**d)"]:
+            rejects(
+                lambda c=name + arguments: error_and_message(parsed(c)), "one message"
+            )
+
+
+def test_an_error_raised_again_is_caught_where_a_clause_around_may_take_it():
+    happens = {"A", "B", "neither"}
+    clauses = [["A"], ["B"], ["A", "B"], [EVERYTHING]]
+
+    def takes(errors: list[str]) -> set[str]:
+        return happens if errors == [EVERYTHING] else set(errors)
+
+    for errors, size in itertools.product(clauses, range(3)):
+        for around in itertools.product(clauses, repeat=size):
+            handlers = [Handler(ast.ExceptHandler(), each, None) for each in around]
+            caught = any(takes(errors) & takes(each) for each in around)
+            # In one try or in one around another.
+            assert caught_around(errors, [handlers]) is caught
+            assert caught_around(errors, [[each] for each in handlers]) is caught
 
 
 def test_a_state_is_made_by_the_calls_that_are_states():
@@ -452,6 +666,69 @@ def test_a_clause_raises_again_at_any_depth():
         for line, expected in [("raise", True), ("raise e", False), ("pass", False)]:
             assert reraises(body("x = 1", wrap.format(line))) is expected
     assert reraises([]) is False
+
+
+def test_a_function_called_directly_is_plain_or_refused_where_it_is_not():
+    call = ast.parse("\n" * 20 + "f()").body[0]
+    assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+    plain = ["", "a", "a, b=1"]
+    parameters = [*plain, "a, /", "*a", "*, a", "a, *, b=1", "**a"]
+    holds = {"x = 1": 0, "g = lambda: 1": 0, "def g(): pass": 1}
+    holds |= {"if a:\n        def g(): pass": 2}
+    for mark, given, (line, depth) in itertools.product(
+        ["", "@d\n"], parameters, holds.items()
+    ):
+        node = function(f"{mark}def f({given}):\n    {line}")
+        if not mark and given in plain and not depth:
+            check_plain(node, call.value)
+            continue
+        with pytest.raises(CompileError) as refusal:
+            check_plain(node, call.value)
+        said = refusal.value.message, refusal.value.line
+        if mark:
+            assert said == (said[0], 21) and "f() has decorators" in said[0]
+        elif given not in plain:
+            assert said == (said[0], 1) and "f has others" in said[0]
+        else:
+            assert said == (said[0], 1 + depth) and "outside f" in said[0]
+
+
+def test_a_call_gives_each_parameter_what_python_gives_it():
+    given = ["1", "2", "3"]
+    named = ["a=4", "b=5", "c=6", "d=7"]
+    for parameters in ["", "a", "a, b", "a, b=8", "a=9, b=8", "a, b=8, c=9"]:
+        source = f"def f({parameters}): return locals()"
+        for places, size in itertools.product(range(4), range(3)):
+            for names in itertools.permutations(named, size):
+                call = f"f({', '.join([*given[:places], *names])})"
+                try:
+                    expected = ran(f"{source}\nr = {call}")["r"]
+                except TypeError:
+                    with pytest.raises(CompileError):
+                        given_arguments(function(source), called(call))
+                    continue
+                found = given_arguments(function(source), called(call))
+                assert {n: ast.literal_eval(v) for n, v in found.items()} == expected
+    # What a dict holds is known only when the machine runs.
+    rejects(
+        lambda: given_arguments(function("def f(a): pass"), called("f(**d)")),
+        "no parameter to unpack into",
+    )
+
+
+def test_a_function_reads_from_its_module_what_it_cannot_run_without():
+    defaults = ["1", "k", "k + m", "[k, {'x': m}]"]
+    bodies = ["return a", "return a + g", "a = b; return a", "return (lambda: g)()"]
+    bodies += ["return [g + i for i in [h]]", "g = 1; return g"]
+    for default, line in itertools.product(defaults, bodies):
+        source = f"def f(a, b={default}): {line}"
+        names = module_reads(function(source))
+        module_names = dict.fromkeys(names, 1)
+        ran(f"{source}\nf(1)", **module_names)
+        for name in names:
+            without = {n: v for n, v in module_names.items() if n != name}
+            with pytest.raises(NameError):
+                ran(f"{source}\nf(1)", **without)
 
 
 def test_the_names_of_a_function_are_told_apart_as_python_does():
