@@ -67,6 +67,7 @@ from sfnx.jsontypes import (
     union,
 )
 from sfnx.module import Constant, data, holds, qualified
+from sfnx.regex import misread
 from sfnx.syntax import reads_context, states_read, unsupported_reference
 
 COMPARISONS: dict[type[ast.cmpop], str] = {
@@ -2767,6 +2768,9 @@ class Translator:
                 'read its variable, as jsonata("$v.a", v=value)',
                 node,
             )
+        problem = misread(held.value)
+        if problem is not None:
+            raise CompileError(problem, node)
         bindings = []
         values = []
         bound: list[str] = []
