@@ -501,6 +501,8 @@ def evaluate(code: str, variables: Mapping[str, object], states: object) -> obje
     its null value, and an undefined result fails as it does in Step Functions."""
     expression = jsonata.Jsonata(readable(code))
     expression.set_output_convert_nulls(False)
+    # Step Functions has no $eval, so its name is as any that is not defined.
+    expression.assign("eval", None)
     # The functions Step Functions adds to JSONata.
     expression.register_lambda("parse", parse)
     expression.register_lambda("uuid", new_uuid)
@@ -1222,8 +1224,8 @@ def scope(
             return value(state.get("Output", state_input), variables, frame)
         if kind == "Fail":
             raise Failure(
-                str(value(state.get("Error", ""), variables, frame)),
-                str(value(state.get("Cause", ""), variables, frame)),
+                text("Error", value(state.get("Error", ""), variables, frame)),
+                text("Cause", value(state.get("Cause", ""), variables, frame)),
             )
         if kind == "Choice":
             rule = next(
@@ -1287,6 +1289,17 @@ def condition(
     if not isinstance(test, bool):
         raise Failure("States.QueryEvaluationError", f"{test!r} is not a boolean")
     return test
+
+
+def text(field: str, given: object) -> str:
+    """The Error or the Cause of a Fail, which fails with another error where
+    an expression gives it anything but a string (TestState; measured)."""
+    if not isinstance(given, str):
+        raise Failure(
+            "States.QueryEvaluationError",
+            f"{field} is {json.dumps(given)}, not a string",
+        )
+    return given
 
 
 def whole(field: str, given: object) -> int:
@@ -1466,7 +1479,8 @@ def run_map(
     source = "STATE_DATA" if distributed and "ItemReader" not in state else None
     entries = map_items(items, distributed, source)
     # Read before the items are selected, and with no failure too (TestState;
-    # measured).
+    # measured). The iterations run one at a time whatever MaxConcurrency says.
+    whole("MaxConcurrency", value(state.get("MaxConcurrency", 0), variables, frame))
     count = whole(
         "ToleratedFailureCount",
         value(state.get("ToleratedFailureCount", 0), variables, frame),

@@ -133,6 +133,8 @@ CONTEXT = {
 }
 # What fails there, with a part of the cause.
 FAILING = {
+    "$eval('1')": "non-function",
+    "$eval": "is undefined",
     "$nothing": "is undefined",
     "$states.none": "is undefined",
     "function($v) { $v }": "unsupported result type",
@@ -910,6 +912,37 @@ def test_a_condition_is_a_boolean_or_a_failure():
                 with pytest.raises(testing.Failure) as failure:
                     testing.condition(rule, {"v": value}, FRAME)
                 assert failure.value.error == "States.QueryEvaluationError"
+
+
+# What a field takes of what an expression gives it, in Step Functions; the
+# state fails on the rest (TestState; measured).
+TAKEN: dict[tuple[str, str], Callable[[object], bool]] = {
+    ("Fail", "Error"): lambda value: isinstance(value, str),
+    ("Fail", "Cause"): lambda value: isinstance(value, str),
+    ("Map", "MaxConcurrency"): lambda value: (
+        type(value) in (int, float) and value in (0, 2, 2147483648)
+    ),
+}
+
+
+def test_a_state_fails_on_what_a_field_does_not_take():
+    processor = {"StartAt": "p", "States": {"p": {"Type": "Pass", "End": True}}}
+    fields: dict[str, dict[str, object]] = {
+        "Fail": {"Error": "Failed", "Cause": "why"},
+        "Map": {"Items": [1], "ItemProcessor": processor, "End": True},
+    }
+    values: list[object] = [*SCALARS, *NESTED, 0, 2.0, 2147483648, -1, "2"]
+    for ((kind, field), takes), given in itertools.product(TAKEN.items(), values):
+        state = {"Type": kind, **fields[kind], field: "{% $states.input.v %}"}
+        ran = testing.run(machine(state), {"v": given})
+        said = (kind, field, given)
+        if not takes(given):
+            assert ran.error == "States.QueryEvaluationError", said
+        elif kind == "Map":
+            assert ran.output == [1], said
+        else:
+            expected = {**fields[kind], field: given}
+            assert {"Error": ran.error, "Cause": ran.cause} == expected, said
 
 
 def test_assign_and_output_read_the_variables_from_before():
