@@ -3,6 +3,7 @@ codes inside every form of JSONata that holds another, one in the other, where
 what is said follows from what the form does with the code in it."""
 
 import itertools
+import json
 import math
 import operator
 from dataclasses import dataclass
@@ -562,6 +563,19 @@ def test_code_that_reads_something_or_may_differ_is_no_constant():
         if (code, around) != ("{'a': 1}.b", "[HERE]"):
             assert constant(around.replace("HERE", code)) == (False, None)
     assert all(constant(code) == (False, None) for code in BROKEN)
+
+
+def test_a_character_is_constant_unless_it_is_written_as_a_surrogate_pair():
+    """jsonata-python reads the escapes as two characters, where they are one in
+    JSON, so what it computes with them is not what JSONata does."""
+    pair, lone = r"\ud83d\ude00", [r"\ud83d", r"\ude00"]
+    for around in ["'{}'", "'a{}b'", "['{}']", "{{'{}': 1}}", "('{}' = '😀')"]:
+        for written in ["😀", "é", r"\u00e9", r"\ud7ff", r"\ue000"]:
+            found, value = constant(around.format(written))
+            assert found, written
+            assert json.dumps(value, ensure_ascii=False).encode()
+        for written in [pair, *lone]:
+            assert constant(around.format(written)) == (False, None), written
 
 
 def shape_of(code: str) -> object:
