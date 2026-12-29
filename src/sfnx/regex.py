@@ -22,21 +22,57 @@ CLASSES = {
     "w": "0-9A-Za-z_",
     "W": "\\x00-/:-@\\[-\\^`{-\\U0010ffff",
 }
+# The names a class may have in brackets of its own, as in [[:alpha:]].
+NAMES = frozenset(
+    [
+        "alnum",
+        "alpha",
+        "ascii",
+        "blank",
+        "cntrl",
+        "digit",
+        "graph",
+        "lower",
+        "print",
+        "punct",
+        "space",
+        "upper",
+        "word",
+        "xdigit",
+    ]
+)
 # The escapes that are not of a class, outside brackets.
 ANCHORS = {"A": "\\A", "z": "\\Z", "b": "(?a:\\b)", "B": "(?a:(?!\\b))"}
-CONTROLS = "aftnrv"
+CONTROLS = {"a": "\a", "f": "\f", "t": "\t", "n": "\n", "r": "\r", "v": "\v"}
+LAST_CODE_POINT = 0x10FFFF
 MOST_REPEATS = 1000
+# The ways to write a character that are the same inside brackets and outside.
+ESCAPE = (
+    r"\\(?:x\{[0-9A-Fa-f]+\}|x[0-9A-Fa-f]{2}|0[0-7]{0,2}|[1-7][0-7]{1,2}|[^dDsSwWpP])"
+)
+# A number with a zero before it is no count, and the braces are characters.
+COUNT = r"0|[1-9][0-9]*"
 TOKEN = re.compile(
     r"\\Q(?P<quoted>.*?)(?:\\E|\Z)"
-    r"|\\(?P<code>x\{[0-9A-Fa-f]+\}|x[0-9A-Fa-f]{2}|0[0-7]{0,2}|[1-7][0-7]{1,2})"
-    r"|\\(?P<property>[pPC])"
-    r"|\\(?P<escaped>.)"
-    r"|(?P<named>\(\?P?<(?P<name>\w+)>)"
+    r"|\\(?P<anchor>[AzbB])"
+    r"|\\(?P<class>[dDsSwW])"
+    r"|\\(?P<property>[pP])"
+    rf"|(?P<escape>{ESCAPE})"
+    r"|(?P<named>\(\?P?<(?P<name>[0-9A-Za-z_]+)>)"
     r"|(?P<flags>\(\?(?P<on>[A-Za-z]*)(?:-(?P<off>[A-Za-z]+))?(?P<end>[:)]))"
     r"|(?P<extension>\(\?)"
-    r"|(?P<repeat>(?:[*+?]|\{(?P<least>\d+)(?:,(?P<most>\d*))?\})\??)"
-    r"|(?P<posix>\[:)"
+    rf"|(?P<repeat>(?:[*+?]|\{{(?P<least>{COUNT})(?:,(?P<most>{COUNT})?)?\}})\??)"
     r"|(?P<other>.)",
+    re.DOTALL,
+)
+# What is in brackets: a class, or a character and, after a hyphen that is not
+# the last of the brackets, the last one of a range. The colon of [:] is both the
+# first and the last of a name.
+MEMBER = re.compile(
+    r"\[(?P<posix>:(?:.*?:)?)\]"
+    r"|\\(?P<class>[dDsSwW])"
+    r"|\\(?P<property>[pP])"
+    rf"|(?P<low>{ESCAPE}|[^\\])(?:-(?P<high>\\[dDsSwWpP]|{ESCAPE}|[^\\\]]))?",
     re.DOTALL,
 )
 
@@ -128,29 +164,31 @@ def python_pattern(pattern: str) -> str:
 
 def translated(pattern: str) -> Iterator[str]:
     """The pieces of a pattern, as re writes them."""
-    in_class = multiline = repeated = False
+    # Whether what is before a token is there to be repeated, and not a repeat.
+    multiline = repeatable = False
     names: set[str] = set()
-    for token in TOKEN.finditer(pattern):
-        text = token[0]
+    opened = at = 0
+    while token := TOKEN.match(pattern, at):
+        text, at = token[0], token.end()
         if token["quoted"] is not None:
+            if not token["quoted"]:
+                raise Unread(f"{text} is not supported")
             yield re.escape(token["quoted"])
-        elif token["code"] is not None:
-            yield re.escape(chr(code_point(token["code"])))
+        elif token["anchor"]:
+            yield ANCHORS[token["anchor"]]
+        elif token["class"]:
+            yield f"[{CLASSES[token['class']]}]"
         elif token["property"]:
             raise Unread(f"{text} is not supported")
-        elif token["escaped"]:
-            yield escaped(token["escaped"], in_class)
-        elif in_class:
-            if token["posix"]:
-                raise Unread("[: is not supported")
-            in_class = not text.endswith("]")
-            # re warns of what may become an operation on sets.
-            yield re.sub(r"[\[&|~]", r"\\\g<0>", text)
+        elif token["escape"]:
+            yield re.escape(character(text))
         elif token["named"]:
             if token["name"] in names:
                 raise Refused(f"the group {token['name']} is there twice")
             names.add(token["name"])
-            yield f"(?P<{token['name']}>"
+            opened += 1
+            # Nothing reads the name, and re does not take one such as 1x.
+            yield "("
         elif token["flags"]:
             on, off = token["on"], token["off"] or ""
             if set(on + off) - set("imsU"):
@@ -159,39 +197,78 @@ def translated(pattern: str) -> Iterator[str]:
                 multiline = "m" in on
             elif token["end"] == ")" or set(on + off) & set("mU"):
                 raise Unread(f"{text} is not supported here")
+            else:
+                opened += 1
             yield text
         elif token["extension"]:
             raise Refused(f"{pattern[token.start() :][:4]} is not in it")
         elif token["repeat"]:
-            counts = [int(count) for count in (token["least"], token["most"]) if count]
-            if repeated or any(count > MOST_REPEATS for count in counts):
+            least, most = token["least"] or 0, token["most"] or token["least"] or 0
+            if not repeatable or not int(least) <= int(most) <= MOST_REPEATS:
                 raise Refused(f"{text} is not in it there")
             yield text
+        elif text == "[":
+            written, at = brackets(pattern, at)
+            yield written
+        elif text == "\\":
+            raise Refused("a \\ is not in it at the end")
         elif text == "$" and not multiline:
             yield "\\Z"
         else:
-            in_class = text == "[" or token["posix"] is not None
+            opened += {"(": 1, ")": -1}.get(text, 0)
+            if opened < 0:
+                raise Refused("a ) is not in it without a ( before it")
             # What is no repeat is the character itself, as in {,2}.
             yield "\\{" if text == "{" else text
-        repeated = token["repeat"] is not None and not in_class
+        opens = token["named"] or token["flags"] or text in ("(", "|")
+        repeatable = not opens and token["repeat"] is None
+    if opened:
+        raise Refused("a ( is not in it without a ) after it")
 
 
-def code_point(code: str) -> int:
-    """The character \\x{e9}, \\xe9, \\0 or \\12 names."""
-    if code.startswith("x"):
-        return int(code[1:].strip("{}"), 16)
-    return int(code, 8)
+def brackets(pattern: str, start: int) -> tuple[str, int]:
+    """The class of characters in the brackets that open before start, as re
+    writes it, and where the pattern goes on after them. A ] that comes first
+    is a character of the class."""
+    negated = pattern.startswith("^", start)
+    at = first = start + negated
+    written = ["[^" if negated else "["]
+    while at == first or not pattern.startswith("]", at):
+        member = MEMBER.match(pattern, at)
+        if member is None:
+            raise Refused("a [ is not in it without a ] after it")
+        text, at = member[0], member.end()
+        if member["posix"] is not None:
+            if member["posix"][1:-1].removeprefix("^") not in NAMES:
+                raise Refused(f"{text} is not in it")
+            raise Unread(f"{text} is not supported")
+        if member["property"]:
+            raise Unread(f"{text} is not supported")
+        if member["class"]:
+            written.append(CLASSES[member["class"]])
+            continue
+        ends = [character(end) for end in member.group("low", "high") if end]
+        if ends != sorted(ends):
+            raise Refused(f"the range {text} is not in it")
+        # re warns of what may become an operation on sets, such as &&.
+        written.append("-".join(map(re.escape, ends)))
+    return "".join([*written, "]"]), at + 1
 
 
-def escaped(character: str, in_class: bool) -> str:
-    """A backslash and a character, which is the character itself where it is
-    neither an ASCII letter nor a digit."""
-    if character in CLASSES:
-        return CLASSES[character] if in_class else f"[{CLASSES[character]}]"
-    if character in CONTROLS:
-        return f"\\{character}"
-    if character in ANCHORS and not in_class:
-        return ANCHORS[character]
-    if character.isascii() and character.isalnum():
-        raise Refused(f"\\{character} is not in it")
-    return re.escape(character)
+def character(text: str) -> str:
+    """The character that text is, or names after a backslash: by its code, as
+    \\x{e9}, \\xe9, \\0 and \\12 do, or by itself where it is neither an ASCII
+    letter nor a digit."""
+    if not text.startswith("\\"):
+        return text
+    name = text[1:]
+    if name in CONTROLS:
+        return CONTROLS[name]
+    if len(name) == 1 and name != "0" and name.isascii() and name.isalnum():
+        raise Refused(f"{text} is not in it")
+    if name[0] not in "x01234567":
+        return name
+    code = int(name[1:].strip("{}"), 16) if name[0] == "x" else int(name, 8)
+    if code > LAST_CODE_POINT:
+        raise Refused(f"{text} is not in it")
+    return chr(code)

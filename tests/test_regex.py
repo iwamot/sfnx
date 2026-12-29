@@ -1,5 +1,5 @@
 """What sfnx.regex makes of a regular expression, against what Step Functions
-gave (TestState; measured on 2026-12-29) and what RE2 says of each class."""
+gave (TestState; measured on 2026-12-29) and what RE2 says of its syntax."""
 
 import itertools
 import re
@@ -108,10 +108,72 @@ UNREAD = [
     r"(?U)a+",
     r"(?m:^)b",
     r"b(?i)|d",
-    r"(?<1x>a)",
-    r"\C",
     r"^*a",
+    r"a*\Q\E?",
 ]
+# What is not in the syntax of RE2, or has no meaning there: Step Functions fails
+# on each, or refuses the definition (TestState; measured on 2026-12-29).
+REFUSED = [
+    "[]",
+    "[^]",
+    "[]a",
+    "[a",
+    "[a\\",
+    "[b-a]",
+    "[]-[]",
+    "[a--]",
+    r"[a-\d]",
+    r"[a-\]]",
+    r"[\Qa\E]",
+    r"[\z]",
+    r"[\C]",
+    r"[\1]",
+    "[[:letter:]]",
+    "[[:]a:]",
+    "[[:]]",
+    "[a[:b]:]+",
+    r"\C",
+    r"\x{110000}",
+    r"[\x{110000}]",
+    "a\\",
+    "(a",
+    "a)",
+    ")a(",
+    "(?:a",
+    "*a",
+    "a|*",
+    "(+)",
+    "(?i)*",
+    "a{2,1}",
+    "a{1,1001}",
+    "(?<>a)",
+    "(?P<é>a)",
+    "(?-:a)",
+]
+# What a character or a range is in brackets.
+MEMBERS = {
+    "a": "a",
+    "é": "é",
+    "[": "[",
+    "^": "^",
+    "*": "*",
+    "$": "$",
+    "(?": "(?",
+    "[:": "[:",
+    "&&": "&",
+    "||": "|",
+    r"\]": "]",
+    r"\-": "-",
+    r"\x61": "a",
+    r"\x{e9}": "é",
+    r"\12": "\n",
+    r"\t": "\t",
+    "a-c": "abc",
+    "+--": "+,-",
+    r"\[-\]": "[\\]",
+    r"\d": "0123456789",
+    r"\s": "\t\n\f\r ",
+}
 NO_FLAGS = RegexFlags()
 # What the classes are in RE2, which knows ASCII only.
 ASCII_CLASSES = {
@@ -130,6 +192,42 @@ def test_a_pattern_matches_what_it_does_in_step_functions(pattern, text, given):
             compiled.search(text)
     else:
         assert compiled.sub("_", text) == given
+
+
+def test_a_pattern_out_of_the_syntax_fails_when_it_is_matched():
+    for pattern in REFUSED:
+        with pytest.raises(jsonata.JException):
+            regex.engine(pattern, NO_FLAGS).search("a")
+
+
+def test_brackets_hold_each_character_written_in_them_or_every_other():
+    # A ] is a character where it comes first, and a - where it comes first or
+    # last. After [:, only :] makes a name, and the colon may be the same.
+    for first, last, negated in itertools.product(["", "]", "-"], ["", "-"], "^ "):
+        for written in itertools.permutations(MEMBERS, 2):
+            inside = f"{first}{''.join(written)}{last}"
+            if inside.startswith("^") and negated == " ":
+                continue
+            if inside.endswith("[:"):
+                continue
+            held = {*first, *last, *"".join(MEMBERS[each] for each in written)}
+            pattern = f"[{negated.strip()}{inside}]"
+            compiled = regex.engine(f"{pattern}+", NO_FLAGS)
+            others = {*map(chr, range(128)), "é", "ê"} - held
+            matched, not_matched = (others, held) if negated == "^" else (held, others)
+            assert compiled.sub("", "".join(matched)) == "", pattern
+            text = "".join(not_matched)
+            assert compiled.sub("", text) == text, pattern
+
+
+def test_braces_are_a_count_only_where_a_count_is_in_them():
+    for least, most in itertools.product(["", "0", "2", "02"], ["", "3"]):
+        braces = f"{{{least},{most}}}"
+        compiled = regex.engine(f"a{braces}", NO_FLAGS)
+        if least in ("0", "2"):
+            assert compiled.sub("", "aaa") == "", braces
+        else:
+            assert compiled.sub("", f"aaa{braces}") == "aa", braces
 
 
 def test_what_is_written_after_a_pattern_changes_nothing():
@@ -164,9 +262,7 @@ def test_a_class_and_its_opposite_share_out_the_characters_as_ascii():
     for name, members in ASCII_CLASSES.items():
         for in_brackets in (False, True):
             written = [
-                f"[{regex.escaped(each, True)}]"
-                if in_brackets
-                else regex.escaped(each, False)
+                regex.python_pattern(rf"[\{each}]" if in_brackets else rf"\{each}")
                 for each in (name, name.upper())
             ]
             inside, outside = map(re.compile, written)
@@ -177,9 +273,9 @@ def test_a_class_and_its_opposite_share_out_the_characters_as_ascii():
 
 def test_a_character_is_named_by_its_code_in_every_way_of_writing_it():
     for code in range(1, 0o400):
-        ways = [f"x{code:02x}", f"x{{{code:X}}}", f"0{code:02o}"[-3:]]
+        ways = [rf"\x{code:02x}", rf"\x{{{code:X}}}", "\\" + f"0{code:02o}"[-3:]]
         for way in ways if code < 0o100 else ways[:2]:
-            assert regex.code_point(way) == code, way
+            assert regex.character(way) == chr(code), way
 
 
 def test_the_pieces_of_a_pattern_that_means_the_same_in_re_are_its_own():
@@ -203,6 +299,9 @@ def test_a_problem_is_told_for_what_step_functions_reads_otherwise_or_fails_on()
             else:
                 assert (told is None) == (not letters), pattern
                 assert told is None or told.endswith(f": /(?{letters}){pattern}/")
+        for pattern in REFUSED:
+            told = regex.problem(pattern, flags)
+            assert told is not None and f"/{pattern}/" in told and "RE2" in told
         for pattern in UNREAD:
             assert (regex.problem(pattern, flags) is None) == (not letters), pattern
 
