@@ -58,6 +58,7 @@ from sfnx.jsontypes import (
     Type,
     of,
 )
+from sfnx.syntax import Sensitivity
 from sfnx.testing import Failure, evaluate
 
 VALUES: dict[str, object] = {
@@ -604,3 +605,22 @@ def test_no_builder_changes_what_it_is_given():
     obj([("a", items[0])])
     uses(items)
     assert items == given
+
+
+def test_what_moving_an_expression_must_keep_is_what_its_calls_ask():
+    """A random value changes with each call of it, the time with each
+    evaluation, and code the parser cannot read may do either."""
+    asked = {
+        "$x": Sensitivity(False, False, False),
+        "'$random()'": Sensitivity(False, False, False),
+        "$random()": Sensitivity(True, False, False),
+        "$now()": Sensitivity(False, True, False),
+        "$millis() & $uuid()": Sensitivity(True, True, False),
+        "$eval('1')": Sensitivity(False, False, True),
+    }
+    for (code, needs), around in itertools.product(asked.items(), ["{}", "[{}, 1]"]):
+        for told in [False, True]:
+            # What else is known of the expression says nothing of that.
+            value = expression(around.format(code), defined=told, total=told)
+            assert value.sensitivity == needs, code
+    assert expression("$x +").sensitivity.dependencies_unknown

@@ -410,3 +410,88 @@ def test_code_is_misread_where_its_first_regular_expression_with_a_problem_is():
     # Not regular expressions: a string, a comment, a division, no JSONata.
     for code in ["'/a/i'", "$s /* /a/i */", "$i/2/i", "$x(", "/a/i $", "", "/* /a/i"]:
         assert regex.misread(code) is None, code
+
+
+# What may be in brackets, each with the characters it holds, by the syntax of
+# RE2: a [ in them opens nothing, a hyphen after a range is itself.
+HELD = {
+    "a": {"a"},
+    "é": {"é"},
+    "\U0001f600": {"\U0001f600"},
+    "[": {"["},
+    "[a": {"[", "a"},
+    "a^": {"a", "^"},
+    ".*$|(": {".", "*", "$", "|", "("},
+    r"\]": {"]"},
+    r"\\": {"\\"},
+    r"\^": {"^"},
+    r"\n": {"\n"},
+    r"\x{1F600}": {"\U0001f600"},
+    "a-c": {"a", "b", "c"},
+    "a-c-e": {"a", "b", "c", "-", "e"},
+    r"\x61-\x63": {"a", "b", "c"},
+    **{rf"\{name}": members for name, members in ASCII_CLASSES.items()},
+    **{
+        rf"\{name.upper()}": {*CHARACTERS} - members
+        for name, members in ASCII_CLASSES.items()
+    },
+}
+
+
+def test_brackets_end_at_the_first_closing_one_that_is_no_character():
+    """What is before them and after them is not theirs, a ] included."""
+    for (first, one), (second, other), negated, before, after in itertools.product(
+        [("", set()), ("]", {"]"}), ("-", {"-"})],
+        HELD.items(),
+        ["", "^"],
+        ["", "[a]", "é"],
+        ["", "]", "a]", "[b]", "+"],
+    ):
+        inside = f"{negated}{first}{second}"
+        pattern = f"{before}[{inside}]{after}"
+        start = len(before) + 1
+        written, end = regex.brackets(pattern, start)
+        assert pattern[end:] == after, pattern
+        compiled = re.compile(written)
+        held = one | other
+        for character in CHARACTERS:
+            matched = compiled.fullmatch(character) is not None
+            assert matched == ((character in held) == (not negated)), pattern
+
+
+def test_brackets_that_are_never_closed_or_hold_no_member_are_refused():
+    names = ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower"]
+    names += ["print", "punct", "space", "upper", "word", "xdigit"]
+    for before, negated in itertools.product(["", "a", "]"], ["", "^"]):
+        opened = f"{before}[{negated}"
+        for inside in ["", "]", "a", "[a", "a-", r"\]", "\\", "[:alpha:]"[:-1]]:
+            with pytest.raises(regex.Refused):
+                regex.brackets(opened + inside, len(before) + 1)
+        for inside in ["c-a", r"\q", r"a-\w", "[:none:]", "[:Alpha:]", "[::]"]:
+            with pytest.raises(regex.Refused):
+                regex.brackets(f"{opened}{inside}]", len(before) + 1)
+        # RE2 has these, and they are not read here.
+        for inside in [r"\pN", r"\P{Greek}", *(f"[:{name}:]" for name in names)]:
+            with pytest.raises(regex.Unread):
+                regex.brackets(f"{opened}{inside}]", len(before) + 1)
+            with pytest.raises(regex.Unread):
+                regex.brackets(
+                    f"{opened}{inside.replace('[:', '[:^')}]", len(before) + 1
+                )
+
+
+def test_the_match_after_the_last_asked_for_is_looked_for_and_not_given():
+    for size, count in itertools.product(range(5), range(6)):
+        found = [*re.finditer("a", "a" * size)]
+        left = iter(found)
+        given = regex.first(left, count)
+        assert given == (found[:count] if count else found)
+        # All of them are looked for where count is 0.
+        assert [*left] == (found[count + 1 :] if count else [])
+
+
+def test_a_failing_pattern_says_why():
+    for reason in ["", "/é(?=a)/: (?=a is not in it"]:
+        with pytest.raises(jsonata.JException) as raised:
+            regex.Failing(reason).fail()
+        assert reason in str(raised.value)

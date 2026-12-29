@@ -317,3 +317,15 @@ def test_long_values_are_bound_only_where_that_makes_the_whole_shorter():
             if again and again != set(values):
                 kept = scope().binding_long(whole, plain, values, lambda _: None)
                 assert kept is whole
+
+
+def test_pending_assignments_are_there_from_the_first_to_the_last():
+    """Neither a comment nor a name of their Pass is an assignment, and one
+    that takes the place of another leaves some."""
+    node = ast.parse("a = 1").body[0]
+    for remarks, named in itertools.product([(), ("why",)], [None, ("Name", node)]):
+        pending = Pending(remarks=remarks, named=named)
+        assert not pending
+        for name in ["a", "a", "b"]:
+            pending = pending.adding(name, literal(None), node, Origin(node), node)
+            assert pending
