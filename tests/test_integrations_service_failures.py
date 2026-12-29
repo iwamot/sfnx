@@ -4,33 +4,32 @@ from collections.abc import Callable
 
 import pytest
 from botocore.exceptions import DataNotFoundError
-from botocore.session import Session
+from botocore.loaders import Loader
 from footfault import Failure, Patch, Result, check, run
 
 from sfnx.integrations import SERVICES
 from sfnx.integrations_service import (
     integration,
+    loader,
     operation_resource,
     sdk_error,
     sdk_service,
     service_ids,
     service_model,
     services,
-    session,
 )
 
-FAILURES = [
-    Failure(DataNotFoundError(data_path="sdb/service-2")),
-    Failure(PermissionError("no access to the data")),
-]
+# A directory of data that is not there is passed over, not told of.
+UNREADABLE = Failure(PermissionError("no access to the data"))
+NO_DATA = Failure(DataNotFoundError(data_path="sdb/service-2"))
 NAMES = Patch(
-    Session.get_available_services,
-    fake=lambda session: ["dynamodb", "sdb", "emr-containers"],
-    failures=FAILURES,
+    Loader.list_available_services,
+    fake=lambda loader, type_name: ["dynamodb", "sdb", "emr-containers"],
+    failures=[UNREADABLE],
 )
-MODELS = Patch(Session.get_service_model, failures=FAILURES)
+MODELS = Patch(Loader.load_service_model, failures=[NO_DATA, UNREADABLE])
 CACHES = [
-    session.cache_clear,
+    loader.cache_clear,
     services.cache_clear,
     service_ids.cache_clear,
     integration.cache_clear,

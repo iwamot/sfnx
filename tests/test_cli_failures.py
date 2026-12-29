@@ -9,23 +9,28 @@ from pathlib import Path
 
 import pytest
 from botocore.exceptions import DataNotFoundError
-from botocore.session import Session
+from botocore.loaders import Loader
 from footfault import Failure, Patch, Result, check, run
 
 from sfnx import integrations_service
-from sfnx.cli import main, write
+from sfnx.cli import main, printing, write
 
 DENIED = Failure(PermissionError(errno.EACCES, "Permission denied", "the file"))
-FULL = Failure(OSError(errno.ENOSPC, "No space left on device", "the file"))
+
+
+def no_space(*_: object) -> None:
+    """What a write to a file that is open raises, which does not name it."""
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+FULL = Failure(no_space)
 BROKEN_PIPE = Failure(BrokenPipeError(errno.EPIPE, "Broken pipe"))
-# print writes the end of what it prints, which is empty here, on its own.
-NOT_PRINTED = Failure(BROKEN_PIPE.effect, when=lambda text: text != "")
 NO_DATA = Failure(DataNotFoundError(data_path="dynamodb/service-2"))
+ERRNO = {DENIED: errno.EACCES, FULL: errno.ENOSPC, BROKEN_PIPE: errno.EPIPE}
 MESSAGES = {
     DENIED: "the file: Permission denied\n",
-    FULL: "the file: No space left on device\n",
+    FULL: "out/pay.asl.json: No space left on device\n",
     BROKEN_PIPE: "[Errno 32] Broken pipe\n",
-    NOT_PRINTED: "[Errno 32] Broken pipe\n",
 }
 
 
@@ -42,18 +47,56 @@ class Bytes:
 
 class Output:
     """A standard output or error, whose buffer takes bytes as a terminal's
-    does."""
+    does. What it is given is printed once it is flushed."""
 
     def __init__(self) -> None:
         self.text = ""
         self.buffer = Bytes()
+        self.printed = b""
+        self.closed = False
 
     def write(self, text: str) -> int:
         self.text += text
         return len(text)
 
     def flush(self) -> None:
-        pass
+        self.printed = self.text.encode() + self.buffer.written
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_an_output_that_fails_is_closed_so_that_it_does_not_fail_again():
+    stdout = Output()
+
+    def shown() -> None:
+        with printing():
+            print("text", flush=True)
+
+    def what_failed_comes_out(result: Result[None]) -> None:
+        if result.failures():
+            assert isinstance(result.raised, OSError)
+            assert result.raised.errno == ERRNO[result.failures()[0]]
+        else:
+            assert stdout.printed == b"text\n"
+
+    def it_is_closed_where_it_failed(result: Result[None]) -> None:
+        assert len(result.calls(to=stdout.close)) == bool(result.failures())
+
+    with contextlib.redirect_stdout(stdout):
+        check(
+            run(
+                shown,
+                patches=[
+                    Patch(stdout.flush, failures=[BROKEN_PIPE, FULL]),
+                    # Closing it tries to print what is left once more.
+                    Patch(stdout.close, failures=[BROKEN_PIPE]),
+                ],
+                reset=[stdout],
+            ),
+            what_failed_comes_out,
+            it_is_closed_where_it_failed,
+        )
 
 
 @pytest.mark.parametrize(
@@ -75,7 +118,10 @@ def test_write_returns_0_only_with_every_definition_written_whole(
     out, stdout = tmp_path / "out", Output()
     path = None if option is None else str(tmp_path / option)
     patches = (
-        [Patch(stdout.buffer.write, failures=[BROKEN_PIPE])]
+        [
+            Patch(stdout.buffer.write, failures=[BROKEN_PIPE]),
+            Patch(stdout.flush, failures=[BROKEN_PIPE, FULL]),
+        ]
         if option is None
         else [
             Patch(Path.mkdir, failures=[DENIED]),
@@ -86,8 +132,8 @@ def test_write_returns_0_only_with_every_definition_written_whole(
     def left() -> dict[str | None, object]:
         files = [p for p in out.rglob("*") if p.is_file()]
         held: dict[str | None, bytes] = {p.name: p.read_bytes() for p in files}
-        if stdout.buffer.written:
-            held[None] = stdout.buffer.written
+        if stdout.printed:
+            held[None] = stdout.printed
         return {name: json.loads(data) for name, data in held.items()}
 
     def zero_means_every_definition_is_there(result: Result) -> None:
@@ -95,9 +141,14 @@ def test_write_returns_0_only_with_every_definition_written_whole(
             assert result.return_value == 0
             assert left() == whole
 
-    def a_failure_comes_out_as_it_is(result: Result) -> None:
-        for failure in result.failures()[:1]:
-            assert result.raised is failure.effect
+    def a_failure_comes_out_with_the_file_it_is_of(result: Result) -> None:
+        for call in result.failed_calls()[:1]:
+            named = "the file" if call.failure == DENIED else None
+            if call.failure == FULL and call.function == Path.write_bytes:
+                named = str(call.args[0])
+            assert isinstance(result.raised, OSError)
+            told = (result.raised.errno, result.raised.filename)
+            assert told == (ERRNO[call.failure], named)
 
     def what_was_written_before_is_whole(result: Result) -> None:
         for name, definition in left().items():
@@ -112,7 +163,7 @@ def test_write_returns_0_only_with_every_definition_written_whole(
                 reset=[stdout, lambda: shutil.rmtree(out, True)],
             ),
             zero_means_every_definition_is_there,
-            a_failure_comes_out_as_it_is,
+            a_failure_comes_out_with_the_file_it_is_of,
             what_was_written_before_is_whole,
         )
 
@@ -130,7 +181,7 @@ def pay(input):
 def forget_the_models() -> None:
     for cached in [
         integrations_service.integration,
-        integrations_service.session,
+        integrations_service.loader,
         integrations_service.services,
         integrations_service.service_ids,
     ]:
@@ -144,12 +195,14 @@ def test_main_tells_what_failed_by_its_exit_code_and_its_message(
     command, tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
+    # Compiling takes nothing from the user's AWS configuration.
+    monkeypatch.setenv("AWS_PROFILE", "no such profile")
     Path("app.py").write_text(SOURCE)
     stdout, stderr = Output(), Output()
     # Each command prints its answer in its own way, or writes it to a file.
     answers = {
-        "compile": Patch(stdout.buffer.write, failures=[BROKEN_PIPE]),
-        "placeholders": Patch(stdout.write, failures=[NOT_PRINTED]),
+        "compile": Patch(stdout.flush, failures=[BROKEN_PIPE]),
+        "placeholders": Patch(stdout.flush, failures=[BROKEN_PIPE]),
         "-o": Patch(Path.write_bytes, failures=[FULL]),
     }
 
@@ -173,7 +226,7 @@ def test_main_tells_what_failed_by_its_exit_code_and_its_message(
 
     def nothing_is_printed_of_a_run_that_failed(result: Result[int]) -> None:
         if result.failures():
-            assert stdout.text + stdout.buffer.written.decode() == ""
+            assert stdout.printed == b""
 
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         check(
@@ -182,7 +235,7 @@ def test_main_tells_what_failed_by_its_exit_code_and_its_message(
                 args=[[command[0], "app.py", *command[1:]]],
                 patches=[
                     Patch(Path.read_bytes, failures=[DENIED]),
-                    Patch(Session.get_service_model, failures=[NO_DATA]),
+                    Patch(Loader.load_service_model, failures=[NO_DATA]),
                     answers["-o" if "-o" in command else command[0]],
                 ],
                 reset=[

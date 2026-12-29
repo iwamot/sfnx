@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from botocore.exceptions import DataNotFoundError
-from botocore.session import Session
+from botocore.loaders import Loader
 from footfault import Failure, Patch, Result, check, run
 
 from sfnx import errors, integrations_service
@@ -126,10 +126,10 @@ def test_data_that_cannot_be_read_is_no_fault_of_the_source(function, args, righ
         run(
             function,
             args=args,
-            patches=[Patch(Session.get_service_model, failures=failures)],
+            patches=[Patch(Loader.load_service_model, failures=failures)],
             reset=[
                 integrations_service.integration.cache_clear,
-                integrations_service.session.cache_clear,
+                integrations_service.loader.cache_clear,
             ],
         ),
         it_is_compiled_or_the_failure_comes_out,
