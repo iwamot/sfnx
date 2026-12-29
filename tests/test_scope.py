@@ -427,3 +427,37 @@ def test_a_state_is_located_at_each_statement_it_comes_from_where_that_is_kept()
                 "file": "日/app.py",
                 "spans": [places[origin] for origin in dict.fromkeys(origins)],
             }
+
+
+def test_what_holds_assignments_keeps_its_comment_and_ends_with_one_source_line():
+    source = "a = 1\nb = 2\nc = 3"
+    origins = [Origin(node) for node in ast.parse(source).body]
+    kept = scope()
+    kept.locations = Locations(source, "app.py")
+    some = [
+        [*picked]
+        for size in range(3)
+        for picked in itertools.permutations(origins, size)
+    ]
+    written = [None, "", "why", "why\n\nand how", f"about {PREFIX}"]
+    remarks = [[], ["# a"], ["a", "b\nc"]]
+    rest = {"Next": "Done", "Assign": {"a": 1}}
+    for given, before, added in itertools.product([None, kept], some, some):
+        for comment, noted in itertools.product(written, remarks):
+            where = kept.located([*before]) if given and before else None
+            own = [text for text in (comment, where) if text is not None]
+            holder: dict[str, object] = {"Type": "Pass", **copy.deepcopy(rest)}
+            if own:
+                holder["Comment"] = "\n".join(own)
+            start = copy.deepcopy(holder)
+            (given or scope()).describe(holder, [*added], [*noted])
+            assert {k: v for k, v in holder.items() if k != "Comment"} == {
+                k: v for k, v in start.items() if k != "Comment"
+            }
+            lines = [*([] if comment is None else [comment]), *noted]
+            if given is None:
+                assert holder.get("Comment") == ("\n".join(lines) if lines else None)
+                continue
+            assert holder["Comment"] == "\n".join(
+                [*lines, kept.locations.line([*before, *added])]
+            )
