@@ -965,6 +965,19 @@ CASES: tuple[Case, ...] = (
         states=("Succeed",),
     ),
     Case(
+        "a-raise-reads-the-name-of-the-execution",
+        "missing",
+        'name = context["Execution"]["Name"]\nraise Declined(f"{name} stopped {name}")',
+        {},
+        Error("Declined"),
+        "every execution has a name, so the message reads it in place of the "
+        "variable and no Pass is entered before the Fail; CPython has no "
+        "Context Object",
+        python=False,
+        backs="so a value that reads one is never undefined",
+        states=("Fail",),
+    ),
+    Case(
         "an-item-of-the-return-keeps-the-pass",
         "missing",
         't = input["t"] / 1000\nreturn {"x": t}',

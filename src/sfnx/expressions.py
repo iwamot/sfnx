@@ -642,17 +642,38 @@ def negate(value: Expr) -> Expr:
     return expression(code, value.variables, UNARY, of(NUMBER))
 
 
+# The fields of the Context Object every execution has, with the same value in
+# every state of it: an Express execution has no RedriveCount, only a redriven
+# one has RedriveTime, and State is each state's own, so a value that reads it
+# is not one to read in another state.
+ALWAYS_THERE = frozenset(
+    {
+        "$states.context.Execution.Id",
+        "$states.context.Execution.Input",
+        "$states.context.Execution.Name",
+        "$states.context.Execution.RoleArn",
+        "$states.context.Execution.StartTime",
+        "$states.context.StateMachine.Id",
+        "$states.context.StateMachine.Name",
+    }
+)
+
+
 def field(value: Expr, key: str) -> Expr:
-    """value[key] for a literal string key: a path step."""
+    """value[key] for a literal string key: a path step. It may be undefined,
+    unless it is a field of the Context Object that is always there."""
     values = value.type.field(key) if value.type else None
     if "`" in key:
         return call("lookup", [value, literal(key)], values)
     step = key if NAME.fullmatch(key) and key not in LITERALS else "`" + key + "`"
+    code = f"{operand(value, ATOM)}.{step}"
+    there = code in ALWAYS_THERE
     return expression(
-        f"{operand(value, ATOM)}.{step}",
+        code,
         value.variables,
         type=values,
-        total=value.total,
+        defined=there,
+        total=there or value.total,
     )
 
 
