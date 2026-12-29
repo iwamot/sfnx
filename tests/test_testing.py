@@ -47,6 +47,21 @@ NESTED: list[object] = [
 ]
 
 
+def test_an_execution_shows_what_it_did_and_its_output_or_its_error():
+    calls = [testing.Call("s", LAMBDA, value) for value in SCALARS]
+    failures = [None, testing.Failure("E", "why"), testing.Failure("E", "")]
+    for size, failure, output in itertools.product(range(3), failures, SCALARS):
+        states = ("s", "t")[:size]
+        made = tuple(calls[:size])
+        shown = repr(testing.Execution(states, made, output, failure))
+        assert repr(states) in shown
+        assert repr(made) in shown
+        assert (f"output={output!r}" in shown) is (failure is None)
+        ended = "" if failure is None else f"error='E', cause={failure.cause!r}"
+        assert ended in shown
+        assert ("error=" in shown) is (failure is not None)
+
+
 def test_json_is_told_from_what_holds_a_function():
     for value, function in itertools.product([*SCALARS, *NESTED], [len, set(), b""]):
         assert testing.is_json(value)

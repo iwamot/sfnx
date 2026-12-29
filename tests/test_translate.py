@@ -485,9 +485,11 @@ def test_neighbouring_known_pieces_are_one():
 
 
 def test_names_are_listed_with_and_before_the_last():
-    assert spoken(["a", "b"]) == "a and b"
     assert spoken(["a", "b", "c"]) == "a, b and c"
-    assert spoken(["a", "b", "c", "d"]) == "a, b, c and d"
+    for size in range(2, 5):
+        for names in itertools.product(["a", "b.c", "$d"], repeat=size):
+            rest, last = spoken(list(names)).split(" and ")
+            assert [*rest.split(", "), last] == [*names]
 
 
 def test_a_list_and_a_string_are_reversed():
