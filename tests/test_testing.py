@@ -793,6 +793,29 @@ def test_a_wait_reads_whole_seconds_or_a_date_time_and_fails_on_the_rest():
     assert waited("Timestamp", 1480973369, read) == error
 
 
+# What a Task's timeouts take of whole numbers, in an Express execution
+# (measured): a timeout of 0 has passed already.
+LIMITS = {
+    0: None,
+    1: None,
+    99_999_999: None,
+    100_000_000: "States.QueryEvaluationError",
+}
+TIMED_OUT = {("TimeoutSeconds", 0): "States.Timeout"}
+
+
+def test_a_task_takes_as_many_seconds_as_step_functions_does():
+    for field in ["TimeoutSeconds", "HeartbeatSeconds"]:
+        state = {"Type": "Task", "Resource": LAMBDA, "End": True}
+        state[field] = "{% $states.input.v %}"
+        for seconds, error in LIMITS.items():
+            error = TIMED_OUT.get((field, seconds), error)
+            for given in [seconds, float(seconds)]:
+                ran = testing.run(machine(state), {"v": given}, lambda call: "done")
+                assert ran.error == error, (field, given)
+                assert len(ran.calls) == (error is None), (field, given)
+
+
 def test_a_field_takes_whole_numbers_of_0_or_more_only():
     """As TestState reads MaxItemsPerBatch and ToleratedFailureCount."""
     for number in range(4):
@@ -919,9 +942,8 @@ def test_a_condition_is_a_boolean_or_a_failure():
 TAKEN: dict[tuple[str, str], Callable[[object], bool]] = {
     ("Fail", "Error"): lambda value: isinstance(value, str),
     ("Fail", "Cause"): lambda value: isinstance(value, str),
-    ("Map", "MaxConcurrency"): lambda value: (
-        type(value) in (int, float) and value in (0, 2, 2147483648)
-    ),
+    ("Map", "MaxConcurrency"): lambda value: type(value) in (int, float),
+    ("Task", "HeartbeatSeconds"): lambda value: type(value) in (int, float),
 }
 
 
@@ -930,19 +952,42 @@ def test_a_state_fails_on_what_a_field_does_not_take():
     fields: dict[str, dict[str, object]] = {
         "Fail": {"Error": "Failed", "Cause": "why"},
         "Map": {"Items": [1], "ItemProcessor": processor, "End": True},
+        "Task": {"Resource": LAMBDA, "End": True, "Output": [1]},
     }
-    values: list[object] = [*SCALARS, *NESTED, 0, 2.0, 2147483648, -1, "2"]
+    values: list[object] = [*SCALARS, *NESTED, 0, 2.0, 7, -1, "2"]
     for ((kind, field), takes), given in itertools.product(TAKEN.items(), values):
         state = {"Type": kind, **fields[kind], field: "{% $states.input.v %}"}
-        ran = testing.run(machine(state), {"v": given})
+        ran = testing.run(machine(state), {"v": given}, lambda call: None)
         said = (kind, field, given)
-        if not takes(given):
+        if not takes(given) or given in (-1, 1.5):
             assert ran.error == "States.QueryEvaluationError", said
-        elif kind == "Map":
+        elif kind != "Fail":
             assert ran.output == [1], said
         else:
             expected = {**fields[kind], field: given}
             assert {"Error": ran.error, "Cause": ran.cause} == expected, said
+
+
+def test_a_catcher_reads_the_cause_of_a_fail_or_null():
+    for written, cause in [({}, None), ({"Cause": ""}, ""), ({"Cause": "why"}, "why")]:
+        fail = {"Type": "Fail", "Error": "Failed", **written}
+        assert testing.run(machine(fail), {}).cause == cause
+        branch = {"StartAt": "f", "States": {"f": fail}}
+        catcher = {"ErrorEquals": ["Failed"], "Next": "done"}
+        state = {"Type": "Parallel", "Branches": [branch], "End": True}
+        definition = machine({**state, "Catch": [catcher]})
+        definition["States"]["done"] = {"Type": "Succeed"}
+        assert testing.run(definition, {}).output == {"Error": "Failed", "Cause": cause}
+
+
+def test_a_choice_no_rule_of_which_matches_fails_past_every_catcher():
+    choice = {"Type": "Choice", "Choices": [{"Condition": False, "Next": "done"}]}
+    branch = {"StartAt": "c", "States": {"c": choice, "done": {"Type": "Succeed"}}}
+    catcher = {"ErrorEquals": ["States.ALL"], "Next": "caught"}
+    state = {"Type": "Parallel", "Branches": [branch], "End": True}
+    definition = machine({**state, "Catch": [catcher]})
+    definition["States"]["caught"] = {"Type": "Succeed"}
+    assert testing.run(definition, {}).error == "States.Runtime"
 
 
 def test_assign_and_output_read_the_variables_from_before():

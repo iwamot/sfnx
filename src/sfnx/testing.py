@@ -30,6 +30,8 @@ from sfnx.syntax import readable
 
 EXCEEDED = "The specified tolerated failure threshold was exceeded"
 MAP_RUN = "arn:aws:states:us-east-1:123456789012:mapRun:machine"
+# The most seconds a Task's timeouts take (measured).
+MOST_SECONDS = 99_999_999
 # The ends of a Resource whose Task has a token in the Context Object; a
 # request-response Task has none (measured).
 TOKENED = (".waitForTaskToken", ".sync", ".sync:2")
@@ -39,8 +41,10 @@ class Failure(Exception):
     """An error and its cause: what a tasks function raises to fail its Task,
     and what reading the output of a failed execution raises."""
 
-    def __init__(self, error: str, cause: str = ""):
-        super().__init__(f"{error}: {cause}")
+    def __init__(self, error: str, cause: str | None = ""):
+        """cause is None for a Fail that has none, which a catcher reads as
+        null (measured)."""
+        super().__init__(error if cause is None else f"{error}: {cause}")
         self.error = error
         self.cause = cause
 
@@ -103,7 +107,7 @@ class Execution:
         """The output of the execution, or the Failure it failed with raised,
         so that a test expecting an output shows the error it got instead."""
         if self.error is not None:
-            raise Failure(self.error, self.cause or "")
+            raise Failure(self.error, self.cause)
         return self._output
 
     def __repr__(self) -> str:
@@ -1225,7 +1229,9 @@ def scope(
         if kind == "Fail":
             raise Failure(
                 text("Error", value(state.get("Error", ""), variables, frame)),
-                text("Cause", value(state.get("Cause", ""), variables, frame)),
+                text("Cause", value(state["Cause"], variables, frame))
+                if "Cause" in state
+                else None,
             )
         if kind == "Choice":
             rule = next(
@@ -1233,7 +1239,9 @@ def scope(
                 None,
             )
             if rule is None and "Default" not in state:
-                raise Failure("States.NoChoiceMatched")
+                # Not States.NoChoiceMatched, which is JSONPath mode's
+                # (measured).
+                raise Failure("States.Runtime", f"no rule of {name} matches")
             # A rule that matches assigns and outputs by its own fields, and
             # the Default by the state's; the other's do not apply (measured).
             taken = state if rule is None else rule
@@ -1312,6 +1320,20 @@ def whole(field: str, given: object) -> int:
             " of 0 or more",
         )
     return int(given)
+
+
+def limited(field: str, given: object) -> None:
+    """The TimeoutSeconds or the HeartbeatSeconds of a Task, which fails on
+    what is no such number of seconds, and on a timeout of 0, which has passed
+    already (measured)."""
+    seconds = whole(field, given)
+    if seconds > MOST_SECONDS:
+        raise Failure(
+            "States.QueryEvaluationError",
+            f"{field} is {seconds}, more than {MOST_SECONDS}",
+        )
+    if field == "TimeoutSeconds" and seconds == 0:
+        raise Failure("States.Timeout")
 
 
 def waited(
@@ -1422,6 +1444,9 @@ def attempt(
     kind = state["Type"]
     if kind == "Task":
         arguments = value(state.get("Arguments"), variables, frame)
+        for limit in ("TimeoutSeconds", "HeartbeatSeconds"):
+            if limit in state:
+                limited(limit, value(state[limit], variables, frame))
         result = record.call(name, state["Resource"], arguments)
     elif kind == "Parallel":
         branches = state["Branches"]
