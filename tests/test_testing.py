@@ -681,6 +681,50 @@ EXCEEDED = [
 ]
 
 
+# The fewest failures, among none, 1, 2, 3 and 5 of five items, that TestState
+# failed a Map for, by its count and percentage; for 60, where it fails 3 and an
+# execution does not, what the execution gave.
+FEWEST = {
+    (1, 0): 2,
+    (2, 0): 3,
+    (0, 20): 2,
+    (0, 33.3): 2,
+    (0, 39.9): 2,
+    (0, 40): 3,
+    (0, 40.1): 3,
+    (0, 0.5): 1,
+    (0, 100): None,
+    (0, 60): 5,
+    (1, 20): 2,
+    (1, 60): 2,
+    (1, 100): 2,
+    (3, 0): 5,
+    (3, 20): 2,
+    (3, 60): 5,
+    (3, 100): 5,
+}
+
+
+def test_failures_exceed_a_threshold_as_step_functions_finds():
+    for (count, percentage), fewest in FEWEST.items():
+        for failed in [0, 1, 2, 3, 5]:
+            fails = fewest is not None and failed >= fewest
+            assert testing.exceeds(failed, 5, count, percentage) is fails
+
+
+def test_failures_that_are_just_the_percentage_are_tolerated():
+    """An execution let 3 of 5 through at 60, 2 of 5 at 40, 3 of 10 at 30 and
+    1 of 3 at 33.4, and failed 1 of 3 at 33.3."""
+    assert testing.exceeds(1, 3, 0, 33.3) is True
+    assert testing.exceeds(1, 3, 0, 33.4) is False
+    for total in range(1, 400):
+        for failed in range(1, total + 1):
+            tenths, rest = divmod(1000 * failed, total)
+            if not rest:
+                assert testing.exceeds(failed, total, 0, tenths / 10) is False
+                assert testing.exceeds(failed, total, 0, tenths / 10 - 0.05) is True
+
+
 def test_failures_exceed_what_a_map_tolerates():
     """More failures, fewer items or a lower threshold never save a Map."""
     for *given, fails in EXCEEDED:
@@ -745,6 +789,115 @@ def test_a_wait_reads_whole_seconds_or_a_date_time_and_fails_on_the_rest():
         assert waited("Timestamp", value, value) == error
     assert waited("Seconds", timestamp, read) == error
     assert waited("Timestamp", 1480973369, read) == error
+
+
+def test_a_field_takes_whole_numbers_of_0_or_more_only():
+    """As TestState reads MaxItemsPerBatch and ToleratedFailureCount."""
+    for number in range(4):
+        for given in [number, float(number)]:
+            read = testing.whole("Field", given)
+            assert (read, type(read)) == (number, int)
+    for given in [*NESTED, None, True, False, "", "2", -1, -1.0, 0.5, 1.5]:
+        with pytest.raises(testing.Failure, match="^States.Query.*Field is") as failure:
+            testing.whole("Field", given)
+        assert failure.value.error == "States.QueryEvaluationError"
+
+
+def test_a_percentage_is_a_number_from_0_to_100():
+    for given in [0, 0.0, 0.5, 1.5, 33.3, 99.9, 100]:
+        assert testing.share("Field", given) == given
+    for given in [*NESTED, None, True, "", "2", -1, -0.1, 100.1, 101]:
+        with pytest.raises(testing.Failure, match="Field is") as failure:
+            testing.share("Field", given)
+        assert failure.value.error == "States.QueryEvaluationError"
+
+
+ITEMS: list[object] = [None, 0, "a", [], [1, None], {}, {"Key": 1}, {"Value": [2]}]
+
+
+def test_a_map_runs_over_each_item_in_order_with_what_map_item_has():
+    """As TestState gives $states.context.Map.Item."""
+    assert testing.map_items({"a": 1, "b": 2}, True, "STATE_DATA") == [
+        {"Index": 0, "Key": "a", "Value": 1, "Source": "STATE_DATA"},
+        {"Index": 1, "Key": "b", "Value": 2, "Source": "STATE_DATA"},
+    ]
+    for size, source in itertools.product(range(4), [None, "STATE_DATA"]):
+        for items in itertools.product(ITEMS, repeat=size):
+            origin = {} if source is None else {"Source": source}
+            listed = [{"Index": i, "Value": v, **origin} for i, v in enumerate(items)]
+            for distributed in [False, True]:
+                assert testing.map_items(list(items), distributed, source) == listed
+            keys = "xyz"[:size]
+            keyed = dict(zip(keys, items, strict=True))
+            found = testing.map_items(keyed, True, source)
+            assert found == [
+                {**item, "Key": key} for item, key in zip(listed, keys, strict=True)
+            ]
+    refused = [*itertools.product([None, 5, "x", True], [False, True]), ({}, False)]
+    for items, distributed in refused:
+        with pytest.raises(testing.Failure) as failure:
+            testing.map_items(items, distributed, None)
+        assert failure.value.error == "States.QueryEvaluationError"
+
+
+def test_an_item_no_selector_changes_is_passed_on_as_it_is():
+    for value, source in itertools.product(ITEMS, [{}, {"Source": "STATE_DATA"}]):
+        item = {"Index": 1, "Value": value, **source}
+        assert testing.unselected(item) == value
+        assert testing.unselected({**item, "Key": "a"}) == {"Key": "a", "Value": value}
+
+
+# What TestState gave the children of a Map over five items, by its
+# ItemBatcher.
+BATCHES: list[tuple[dict[str, object], list[object]]] = [
+    ({"MaxItemsPerBatch": 0}, [{"Items": [1, 2, 3, 4, 5]}]),
+    ({"MaxItemsPerBatch": 1000}, [{"Items": [1, 2, 3, 4, 5]}]),
+    ({"MaxInputBytesPerBatch": 1000}, [{"Items": [1, 2, 3, 4, 5]}]),
+    ({"MaxItemsPerBatch": 3}, [{"Items": [1, 2, 3]}, {"Items": [4, 5]}]),
+    (
+        {"MaxItemsPerBatch": 2.0, "BatchInput": {"k": 2}},
+        [
+            {"BatchInput": {"k": 2}, "Items": [1, 2]},
+            {"BatchInput": {"k": 2}, "Items": [3, 4]},
+            {"BatchInput": {"k": 2}, "Items": [5]},
+        ],
+    ),
+]
+
+
+def test_batches_hold_every_item_once_in_order_and_are_full_but_the_last():
+    for batcher, inputs in BATCHES:
+        assert [b for b, _ in testing.batches([1, 2, 3, 4, 5], batcher)] == inputs
+    assert testing.batches([], {"MaxItemsPerBatch": 2, "BatchInput": 1}) == []
+    shares: list[dict[str, object]] = [{}, {"BatchInput": None}, {"BatchInput": {}}]
+    for length, size, shared in itertools.product(range(7), range(1, 8), shares):
+        items: list[object] = [[i] for i in range(length)]
+        made = testing.batches(items, {"MaxItemsPerBatch": size, **shared})
+        held = []
+        for child, taken in made:
+            assert isinstance(child, dict)
+            batch = child.pop("Items")
+            assert child == shared
+            assert taken == len(batch) > 0
+            held.append(batch)
+        assert [item for batch in held for item in batch] == items
+        assert all(len(batch) == size for batch in held[:-1])
+        assert all(len(batch) <= size for batch in held)
+    for size in [-1, 1.5, "2", None, True, [2]]:
+        with pytest.raises(testing.Failure, match="MaxItemsPerBatch is"):
+            testing.batches([1, 2], {"MaxItemsPerBatch": size})
+
+
+def test_a_result_writer_gives_where_the_results_are():
+    for label, bucket, prefix in itertools.product(["map", "x"], ["b", "c"], ["", "p"]):
+        writer = {"Resource": "r", "Arguments": {"Bucket": bucket, "Prefix": prefix}}
+        result = testing.written(label, writer)
+        run = result.pop("MapRunArn")
+        assert isinstance(run, str)
+        assert run.split(":")[5] == "mapRun"
+        assert run.split("/")[1].split(":")[0] == label
+        key = f"{prefix}/run/manifest.json"
+        assert result == {"ResultWriterDetails": {"Bucket": bucket, "Key": key}}
 
 
 def test_a_condition_is_a_boolean_or_a_failure():

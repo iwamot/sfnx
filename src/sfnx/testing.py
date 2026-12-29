@@ -8,6 +8,7 @@ import base64
 import binascii
 import decimal
 import hashlib
+import itertools
 import json
 import re
 import time
@@ -17,6 +18,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fractions import Fraction
 from typing import TypeGuard
 
 import jsonata
@@ -1287,6 +1289,18 @@ def condition(
     return test
 
 
+def whole(field: str, given: object) -> int:
+    """The whole number of 0 or more a field takes, which may be written as
+    2.0; the state fails on anything else (measured)."""
+    if not is_number(given) or not float(given).is_integer() or given < 0:
+        raise Failure(
+            "States.QueryEvaluationError",
+            f"{field} is {json.dumps(given, default=str)}, not a whole number"
+            " of 0 or more",
+        )
+    return int(given)
+
+
 def waited(
     state: Mapping[str, object], variables: Mapping[str, object], frame: object
 ) -> tuple[int | None, str | None]:
@@ -1294,13 +1308,7 @@ def waited(
     fails where Step Functions cannot read what it waits for (measured), and
     returns at once."""
     if "Seconds" in state:
-        seconds = value(state["Seconds"], variables, frame)
-        if not is_number(seconds) or not float(seconds).is_integer() or seconds < 0:
-            raise Failure(
-                "States.QueryEvaluationError",
-                f"Seconds is {json.dumps(seconds)}, not a whole number of 0 or more",
-            )
-        return int(seconds), None
+        return whole("Seconds", value(state["Seconds"], variables, frame)), None
     timestamp = value(state["Timestamp"], variables, frame)
     if not isinstance(timestamp, str) or not offset_date_time(timestamp):
         raise Failure(
@@ -1453,54 +1461,39 @@ def run_map(
         items = record.call(name, reader["Resource"], reader.get("Arguments"))
     elif "Items" in state:
         items = value(state["Items"], variables, frame)
-        if not isinstance(items, list) and not (
-            isinstance(items, dict) and distributed and "ItemBatcher" not in state
-        ):
-            raise Failure(
-                "States.QueryEvaluationError",
-                f"Items is {json.dumps(items, default=str)}, not an array",
-            )
     else:
         items = frame["input"]
-        if not isinstance(items, list):
-            raise Failure(
-                "States.QueryEvaluationError",
-                f"the input is {json.dumps(items)}, not an array",
-            )
-    if isinstance(items, dict):
-        entries: list[dict[str, object]] = [
-            {"Key": k, "Value": v} for k, v in items.items()
-        ]
-    else:
-        assert isinstance(items, list)
-        entries = [{"Value": v} for v in items]
+    source = "STATE_DATA" if distributed and "ItemReader" not in state else None
+    entries = map_items(items, distributed, source)
+    # Read before the items are selected, and with no failure too (TestState;
+    # measured).
+    count = whole(
+        "ToleratedFailureCount",
+        value(state.get("ToleratedFailureCount", 0), variables, frame),
+    )
+    percentage = share(
+        "ToleratedFailurePercentage",
+        value(state.get("ToleratedFailurePercentage", 0), variables, frame),
+    )
     # What each item passes on: what the ItemSelector selects from it, which
     # Step Functions evaluates before an ItemBatcher batches the items
     # (TestState; measured), or without one the item itself.
     if "ItemSelector" in state:
         entered_context = frame["context"]
         assert isinstance(entered_context, dict)
-        selected: list[object] = []
-        for position, entry in enumerate(entries):
-            item = {"Index": position, **entry}
-            selecting = {**entered_context, "Map": {"Item": item}}
-            selected.append(
-                value(state["ItemSelector"], variables, {**frame, "context": selecting})
+        selected = [
+            value(
+                state["ItemSelector"],
+                variables,
+                {**frame, "context": {**entered_context, "Map": {"Item": entry}}},
             )
+            for entry in entries
+        ]
     else:
-        objects = isinstance(items, dict)
-        selected = [entry if objects else entry["Value"] for entry in entries]
+        selected = [unselected(entry) for entry in entries]
     # Each child's input, with the number of items it takes.
-    inputs: list[tuple[object, int]] = []
     if "ItemBatcher" in state:
-        batcher = value(state["ItemBatcher"], variables, frame)
-        assert isinstance(batcher, dict)
-        size = batcher.get("MaxItemsPerBatch", len(selected) or 1)
-        for start in range(0, len(selected), size):
-            batch = {"Items": selected[start : start + size]}
-            if "BatchInput" in batcher:
-                batch["BatchInput"] = batcher["BatchInput"]
-            inputs.append((batch, len(batch["Items"])))
+        inputs = batches(selected, value(state["ItemBatcher"], variables, frame))
     else:
         inputs = [(child_input, 1) for child_input in selected]
     results = []
@@ -1524,37 +1517,98 @@ def run_map(
             results.append(
                 scope(processor, dict(variables), child_input, context, record)
             )
-    if failed:
-        count = value(state.get("ToleratedFailureCount", 0), variables, frame)
-        percentage = value(state.get("ToleratedFailurePercentage", 0), variables, frame)
-        assert isinstance(count, int) and isinstance(percentage, int)
-        if exceeds(failed, len(entries), count, percentage):
-            raise Failure("States.ExceedToleratedFailureThreshold", EXCEEDED)
+    if exceeds(failed, len(entries), count, percentage):
+        raise Failure("States.ExceedToleratedFailureThreshold", EXCEEDED)
     if "ResultWriter" in state:
-        writer = value(state["ResultWriter"], variables, frame)
-        assert isinstance(writer, dict)
-        arguments = writer["Arguments"]
-        return {
-            "MapRunArn": f"{MAP_RUN}/{state.get('Label', 'map')}:run",
-            "ResultWriterDetails": {
-                "Bucket": arguments["Bucket"],
-                "Key": f"{arguments['Prefix']}/run/manifest.json",
-            },
-        }
+        return written(
+            state.get("Label", "map"), value(state["ResultWriter"], variables, frame)
+        )
     return results
 
 
-def exceeds(failed: int, total: int, count: int, percentage: int) -> bool:
+def map_items(
+    items: object, distributed: bool, source: str | None
+) -> list[dict[str, object]]:
+    """The Map.Item of each thing a Map runs over: its Index and Value, in an
+    object of items its Key, and the Source, if one is given. Only a
+    distributed Map takes an object (TestState; measured)."""
+    entries: list[dict[str, object]]
+    if isinstance(items, dict) and distributed:
+        entries = [{"Key": k, "Value": v} for k, v in items.items()]
+    elif isinstance(items, list):
+        entries = [{"Value": v} for v in items]
+    else:
+        raise Failure(
+            "States.QueryEvaluationError",
+            f"the items are {json.dumps(items, default=str)}, not an array"
+            + (" or an object" if distributed else ""),
+        )
+    origin = {} if source is None else {"Source": source}
+    return [{"Index": i, **entry, **origin} for i, entry in enumerate(entries)]
+
+
+def unselected(item: Mapping[str, object]) -> object:
+    """What an item of a Map.Item passes on without an ItemSelector: itself, or
+    in an object of items its Key and Value (measured)."""
+    if "Key" in item:
+        return {"Key": item["Key"], "Value": item["Value"]}
+    return item["Value"]
+
+
+def share(field: str, given: object) -> float:
+    """The percentage a field takes, from 0 to 100, with a fraction or not;
+    the state fails on anything else (TestState; measured)."""
+    if not is_number(given) or not 0 <= given <= 100:
+        raise Failure(
+            "States.QueryEvaluationError",
+            f"{field} is {json.dumps(given, default=str)}, not a number from 0 to 100",
+        )
+    return given
+
+
+def batches(selected: list[object], batcher: object) -> list[tuple[object, int]]:
+    """The input of each child of a Map with an ItemBatcher, with the number of
+    items it takes: the items in order, as many as MaxItemsPerBatch in each
+    but the last. Without it, or with 0, one batch takes them all (TestState;
+    measured)."""
+    assert isinstance(batcher, dict)
+    size = whole("MaxItemsPerBatch", batcher.get("MaxItemsPerBatch", 0))
+    shared = {k: v for k, v in batcher.items() if k == "BatchInput"}
+    return [
+        ({"Items": list(batch), **shared}, len(batch))
+        for batch in itertools.batched(selected, size or len(selected) or 1)
+    ]
+
+
+def written(label: object, writer: object) -> dict[str, object]:
+    """The result of a Map with a ResultWriter: where Step Functions would
+    write the results."""
+    assert isinstance(writer, dict)
+    arguments = writer["Arguments"]
+    return {
+        "MapRunArn": f"{MAP_RUN}/{label}:run",
+        "ResultWriterDetails": {
+            "Bucket": arguments["Bucket"],
+            "Key": f"{arguments['Prefix']}/run/manifest.json",
+        },
+    }
+
+
+def exceeds(failed: int, total: int, count: int, percentage: float) -> bool:
     """Whether failed items fail a distributed Map: with no threshold set, any
     failure does, and otherwise exceeding one that is set does. A threshold of 0
-    is not set, though the documentation does not say so."""
+    is not set, though the documentation does not say so. As many
+    failures as the percentage allows do not exceed it (measured; TestState
+    says that 3 of 5 exceed 60)."""
+    if not failed:
+        return False
     if not count and not percentage:
-        return failed > 0
+        return True
     return (
         bool(count)
         and failed > count
         or bool(percentage)
-        and failed * 100 > percentage * total
+        and failed * 100 > Fraction(str(percentage)) * total
     )
 
 
