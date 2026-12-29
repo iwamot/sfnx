@@ -474,23 +474,41 @@ def test_a_child_execution_reads_each_parameter_where_its_input_holds_it():
                 assert (read.defined and read.total) is not batched
 
 
-def test_a_count_is_a_whole_number_within_its_limit_or_may_be_a_number():
+def test_a_count_is_a_whole_number_and_a_percentage_any_up_to_a_hundred():
     node = parsed("x")
-    for value, high in itertools.product([0, 1, 99, 100], [None, 100]):
-        check_count("n", literal(value), high, node)
-    check_count("n", literal(101), None, node)
-    rejects(lambda: check_count("n", literal(101), 100, node), "from 0 to 100")
-    for value, (high, said) in itertools.product(
-        [-1, 1.5, 1.0], [(None, "from 0 or more"), (100, "from 0 to 100")]
-    ):
-        rejects(
-            lambda v=value, h=high: check_count("n", literal(v), h, node),
-            f"n is a whole number {said}",
-        )
-    for kind in [None, of(NUMBER)]:
-        check_count("n", expression("$x", type=kind), 100, node)
-    for value in [literal(True), literal("1"), expression("$x", type=of(ARRAY))]:
-        rejects(lambda v=value: check_count("n", v, 100, node), "n is a number, not ")
+    # As Step Functions says of each in ValidateStateMachineDefinition.
+    for value, is_count, is_percentage in [
+        (0, True, True),
+        (1, True, True),
+        (100, True, True),
+        (101, True, False),
+        (-1, False, False),
+        (1.0, False, True),
+        (33.3, False, True),
+        (100.0, False, True),
+        (100.5, False, False),
+        (-0.5, False, False),
+    ]:
+        for high, taken, said in [
+            (None, is_count, "n is a whole number from 0 or more"),
+            (100, is_percentage, "n is a number from 0 to 100"),
+        ]:
+
+            def check(value: float = value, high: int | None = high) -> None:
+                check_count("n", literal(value), high, node)
+
+            if taken:
+                check()
+            else:
+                rejects(check, said)
+    for high in (None, 100):
+        for kind in [None, of(NUMBER)]:
+            check_count("n", expression("$x", type=kind), high, node)
+        for value in [literal(True), literal("1"), expression("$x", type=of(ARRAY))]:
+            rejects(
+                lambda v=value, h=high: check_count("n", v, h, node),
+                "n is a number, not ",
+            )
 
 
 def test_a_child_execution_is_standard_unless_a_type_is_written():

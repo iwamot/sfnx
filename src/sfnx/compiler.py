@@ -3050,8 +3050,8 @@ LIST_CHANGES = frozenset({"append", "extend", "insert", "remove", "sort", "rever
 DICT_CHANGES = frozenset({"update", "setdefault", "popitem"})
 BOTH_CHANGES = frozenset({"pop", "clear"})
 
-# The options of the maps that are counts, with the field each sets and the
-# highest it takes, None where it has no limit.
+# The options of the maps that are numbers, with the field each sets and the
+# highest it takes: 100 for a percentage, None for a count, which has no limit.
 COUNTS = {
     "max_concurrency": ("MaxConcurrency", None),
     "tolerated_failure_count": ("ToleratedFailureCount", None),
@@ -3297,15 +3297,15 @@ def child_reads(
 
 
 def check_count(name: str, value: Expr, high: int | None, node: ast.expr) -> None:
-    """A count is a whole number up to high, or an expression that may give a
-    number."""
+    """A count is a whole number, and a percentage any number up to high, or
+    either is an expression that may give a number."""
     count = value.template
     if isinstance(count, (int, float)) and not isinstance(count, bool):
-        if not (
-            isinstance(count, int) and count >= 0 and (high is None or count <= high)
-        ):
-            limit = f" to {high}" if high is not None else " or more"
-            raise CompileError(f"{name} is a whole number from 0{limit}", node)
+        if high is None:
+            if not (isinstance(count, int) and count >= 0):
+                raise CompileError(f"{name} is a whole number from 0 or more", node)
+        elif not 0 <= count <= high:
+            raise CompileError(f"{name} is a number from 0 to {high}", node)
     elif value.type is not None and value.type.kinds != {NUMBER}:
         raise CompileError(
             f"{name} is a number, not {article(value.type.describe())}", node
