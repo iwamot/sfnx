@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import operator
+import re
 from dataclasses import dataclass
 
 import jsonata
@@ -856,7 +857,51 @@ FILLED = {
     "toMillis": ("", "'a', 'b'"),
     "fromMillis": ("", "1, 'a', 'b'"),
 }
-UNFILLED = ["count", "sum", "map", "filter", "exists", "type", "append", "now"]
+# The signatures of the functions whose first argument, left out, is the
+# context, as JSONata registers them: what each argument may be, - after what the
+# context fills, and ? after what may be left out.
+SIGNATURES = {
+    "string": "x-b?",
+    "substring": "s-nn?",
+    "substringBefore": "s-s",
+    "substringAfter": "s-s",
+    "lowercase": "s-",
+    "uppercase": "s-",
+    "length": "s-",
+    "trim": "s-",
+    "pad": "s-ns?",
+    "match": "s-fn?",
+    "contains": "s-(sf)",
+    "replace": "s-(sf)(sf)n?",
+    "split": "s-(sf)n?",
+    "formatNumber": "n-so?",
+    "formatBase": "n-n?",
+    "formatInteger": "n-s",
+    "parseInteger": "s-s",
+    "number": "(nsb)-",
+    "floor": "n-",
+    "ceil": "n-",
+    "round": "n-n?",
+    "abs": "n-",
+    "sqrt": "n-",
+    "power": "n-n",
+    "boolean": "x-",
+    "not": "x-",
+    "sift": "o-f?",
+    "keys": "x-",
+    "lookup": "x-s",
+    "spread": "x-",
+    "each": "o-f",
+    "base64encode": "s-",
+    "base64decode": "s-",
+    "encodeUrlComponent": "s-",
+    "encodeUrl": "s-",
+    "decodeUrlComponent": "s-",
+    "decodeUrl": "s-",
+    "toMillis": "s-s?",
+    "fromMillis": "n-s?s?",
+    "clone": "(oa)-",
+}
 
 
 def symbols(arguments: str) -> tuple[str, ...]:
@@ -866,10 +911,29 @@ def symbols(arguments: str) -> tuple[str, ...]:
     return tuple(symbols_of(argument) for argument in call.arguments)
 
 
-def test_a_function_takes_the_context_where_its_documentation_says():
+def test_a_function_takes_the_context_where_its_signature_says():
+    """A pattern takes the calls its signature does, an argument to a group,
+    and finds nothing for the first where the call leaves it out."""
     found = filled_from_context()
-    assert set(FILLED) <= set(found)
-    assert not set(UNFILLED) & set(found)
+    assert set(found) == set(SIGNATURES)
+    for name, signature in SIGNATURES.items():
+        places = re.findall(r"([a-z]|\([a-z]+\))([-?]?)", signature)
+        kinds = [SYMBOLS if kind == "x" else kind.strip("()") for kind, _ in places]
+        needed = sum(mark != "?" for _, mark in places)
+        assert found[name].groups == len(places), name
+        for size in range(needed, len(places) + 1):
+            left = ("",) * (len(places) - size)
+            for given in itertools.product(*kinds[:size]):
+                matched = found[name].fullmatch("".join(given))
+                assert matched is not None, (name, given)
+                assert matched.groups() == given + left, (name, given)
+        for given in itertools.product(*kinds[1:needed]):
+            matched = found[name].fullmatch("".join(given))
+            assert matched is not None, (name, given)
+            assert matched[1] == "", (name, given)
+        # One argument more than there are places for.
+        for given in itertools.product("asnblfo", repeat=len(places) + 1):
+            assert found[name].fullmatch("".join(given)) is None, (name, given)
 
 
 def test_an_argument_left_out_may_be_filled_and_one_written_is_not():
@@ -978,3 +1042,144 @@ def test_the_nodes_within_a_field_are_found_in_order_in_any_nesting():
     for (field, found), (other, more) in itertools.product(fields, repeat=2):
         assert list(within(field)) == found
         assert list(within([field, (other,)])) == [*found, *more]
+
+
+def test_the_fields_of_states_are_the_names_right_after_it():
+    names = {"a": "a", "`b c`": "b c", "入力": "入力", "d[0]": "d"}
+    others = ["(e)", "*", "$f()", "**", "{'k': 1}"]
+    for size in range(1, 4):
+        for steps in itertools.product([*names, *others], repeat=size):
+            tree = tree_of(".".join(["$states", *steps]))
+            if tree is None or tree.type != "path":
+                # Not each of the others may be a step after any other.
+                assert set(steps) & set(others)
+                continue
+            assert tree.steps is not None
+            plain = itertools.takewhile(lambda step: step in names, steps)
+            expected = tuple(names[step] for step in plain)
+            assert syntax.fields(tree.steps[0], tree.steps[1:]) == expected, steps
+    # A path that filters $states itself, or binds a name to it.
+    for head in ["$states[0]", "$states[a = 1]", "$states@$s", "$states#$i"]:
+        steps = node_of(f"{head}.a.b").steps
+        assert steps is not None
+        assert syntax.fields(steps[0], steps[1:]) == ()
+
+
+def test_only_a_variable_with_a_name_and_no_filter_is_named():
+    after = ["", "[0]", "[$ > 1]", "@$e.a", "#$i.a"]
+    for name, rest in itertools.product(["$x", "$入力", "$states", "$x1"], after):
+        first = next(n for n in nodes(node_of(name + rest)) if n.type == "variable")
+        assert syntax.named(first) == (rest == ""), name + rest
+    for code in ["$", "$$", "x", "'$x'", "1", "($x)", "[$x]", "$x()", "$x.a", "-$x"]:
+        assert not syntax.named(node_of(code)), code
+
+
+def test_what_follows_a_node_and_would_take_another_in_its_place_groups_it():
+    for code, after in itertools.product(
+        ["$x", "$x.a", "($x)", "[1, 2]", "$f(1)"],
+        ["", "[0]", "[a = 1]", "{'k': 1}", "[0]{'k': 1}", "@$e.a", "#$i.a"],
+    ):
+        found = [n for n in nodes(node_of(code + after)) if syntax.grouped(n)]
+        assert bool(found) == (after != ""), code + after
+
+
+def test_parentheses_wrap_one_expression_and_no_filter():
+    insides = {"": 0, "1": 1, "$x": 1, "(1)": 1, "$x := 1": 1, "1; 2": 2, "(1); (2)": 2}
+    for (inside, count), after in itertools.product(insides.items(), ["", "[0]"]):
+        code = f"({inside}){after}"
+        assert syntax.wraps(node_of(code)) == (count == 1 and not after), code
+    for code in ["1", "[1]", "$f(1)", "(1) + (2)", "(1).a", "'(1)'", "{'k': (1)}"]:
+        assert not syntax.wraps(node_of(code)), code
+
+
+def test_a_node_reads_a_name_at_most_as_often_as_unbound_code_does():
+    for (code, (_, most)), form in itertools.product(READING.items(), FORMS):
+        tree = node_of(form.around(code))
+        for bound in [of(), of("y"), of("c", "r", "v")]:
+            assert syntax.most(tree, "x", bound) == times(most, form.most)
+        # Bound around it, the name is another variable's.
+        for bound in [of("x"), of("x", "y")]:
+            assert syntax.most(tree, "x", bound) == 0
+
+
+def test_json_evaluates_to_its_own_text():
+    exact: list[object] = [True, False, 0, -7, 2**53 - 1, "", "a", "é😀", 'q"\\\n']
+    around = [lambda v: v, lambda v: [v], lambda v: {"k é": v}, lambda v: [1, [v]]]
+    for value, one, other in itertools.product(exact, around, around):
+        given = other(one(value))
+        code = json.dumps(given, ensure_ascii=False)
+        assert syntax.evaluated(code) == (True, code), code
+    # One text for one value, however the code writes it.
+    for code in ["2", "2.0", "1 + 1", "(2)", "$count([0, 1])", "2 /* c */"]:
+        assert syntax.evaluated(code) == (True, "2"), code
+    for code in [*BROKEN, "$x", "a", "$random()", "1.5", "null", "1 / 0", "'${N}'", ""]:
+        assert syntax.evaluated(code) == (False, ""), code
+
+
+def test_plain_json_has_the_kinds_of_python_and_a_whole_number_as_an_int():
+    scalars = [None, True, "é", 1, 1.5, 2.0, -0.0, float(2**53), math.inf]
+    texts = ["null", "true", '"é"', "1", "1.5", "2", "0", "9007199254740992.0"]
+    texts += ["Infinity"]
+    around = [
+        (lambda v: v, "{}"),
+        (lambda v: [v, []], "[{}, []]"),
+        (lambda v: {"k": v}, '{{"k": {}}}'),
+    ]
+    for (value, text), (one, first), (other, second) in itertools.product(
+        zip(scalars, texts, strict=True), around, around
+    ):
+        given = other(one(value))
+        before = repr(given)
+        found = syntax.plain(given)
+        assert json.dumps(found, ensure_ascii=False) == second.format(
+            first.format(text)
+        )
+        assert repr(given) == before
+    # What jsonata-python gives an array as is a list of its own kind.
+    array = jsonata.Jsonata("[1, [2]]").evaluate(None)
+    found = syntax.plain(array)
+    assert type(array) is not list
+    assert isinstance(found, list) and type(found) is type(found[1]) is list
+    assert found == [1, [2]]
+
+
+def test_a_part_of_the_context_every_state_reads_alike_is_shared():
+    # The parts of the Context Object, by its documentation.
+    parts = {"Execution": True, "StateMachine": True, "Map": True}
+    parts |= {"State": False, "Task": False}
+    heads = ["context", "input", "result", "errorOutput"]
+    for head, (part, alike), rest in itertools.product(
+        heads, parts.items(), [(), ("Id",), ("Item", "Index")]
+    ):
+        assert syntax.shared((head, part, *rest)) == (head == "context" and alike)
+    # Read whole, it has the parts that differ too.
+    for path in [(), *((head,) for head in heads), ("Execution", "Id")]:
+        assert not syntax.shared(path)
+
+
+def test_what_is_bound_around_a_node_is_not_free_in_it():
+    for (code, reads), form in itertools.product(NAMES.items(), FORMS):
+        tree = node_of(form.around(code))
+        every = reads | form.reads
+        for size in range(3):
+            for bound in itertools.combinations(["a", "x", "w", "states", "c"], size):
+                assert set(syntax.free(tree, of(*bound))) == every - of(*bound)
+
+
+def test_the_parameters_of_a_function_are_the_names_it_is_written_with():
+    names = ["a", "b1", "入力"]
+    for size in range(4):
+        for picked in itertools.permutations(names, size):
+            written = ", ".join(f"${name}" for name in picked)
+            tree = node_of(f"function({written}) {{ $a + $c }}")
+            assert syntax.parameters(tree) == of(*picked)
+
+
+def test_the_text_of_a_node_is_its_name_or_what_its_string_says():
+    texts = ["a", "入力", "a_1", "states"]
+    for text in texts:
+        assert syntax.text(node_of(f"${text}")) == text
+        assert syntax.text(node_of(f'"{text}"')) == text
+    for text in ["", "$a", "it's", 'a"b', "\n", "\\", "😀"]:
+        assert syntax.text(node_of(json.dumps(text, ensure_ascii=False))) == text
+    assert syntax.text(node_of("$")) == ""

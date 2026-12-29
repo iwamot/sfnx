@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from sfnx.graph import MAX_NAME, renaming, serial_name, serialed
+from sfnx.graph import MAX_NAME, Graph, renaming, serial_name, serialed
 from tests.machines import Picks
 
 LONG = "send " + "a" * 80
@@ -132,3 +132,47 @@ def renaming_holds(operations: list[tuple[str, str, bool]]) -> None:
     assert renaming(taken, kept) == expected
     assert (taken, kept) == (given_taken, given_kept)
     assert renaming(taken, set(taken)) == {}
+
+
+ENDING = ["Succeed", "Fail", "Choice"]
+
+
+def test_control_reaches_the_end_of_a_graph_unless_its_last_state_ends_it():
+    kinds = [*ENDING, "Pass", "Task", "Wait", "Parallel", "Map"]
+    assert Graph().reachable
+    for before, kind, ends in itertools.product(["Pass", "Task"], kinds, [False, True]):
+        graph = Graph()
+        graph.add("one", {"Type": before})
+        assert graph.reachable
+        graph.add("two", {"Type": kind, **({"End": True} if ends else {})})
+        assert graph.reachable == (kind not in ENDING and not ends)
+
+
+def test_a_graph_names_a_state_among_the_names_it_shares():
+    for prefix, base, taken in itertools.product(["", "f."], BASES[:5], range(3)):
+        names: set[str] = set()
+        for _ in range(taken):
+            names.add(serial_name(prefix, base, names))
+        before = set(names)
+        assert Graph(prefix, names).name(base) == serial_name(prefix, base, names)
+        # Only a state added takes the name.
+        assert names == before
+
+
+def test_the_definition_starts_at_the_first_state_and_has_each_in_order():
+    for size in range(1, 5):
+        for bases in itertools.product(["x", "y"], repeat=size):
+            graph = Graph("f.")
+            states = [{"Type": "Pass", "Output": i} for i in range(size)]
+            names = [graph.add(*each) for each in zip(bases, states, strict=True)]
+            following = [{"Next": name} for name in names[1:]]
+            expected = [
+                {"Type": "Pass", "Output": i, **after}
+                for i, after in enumerate([*following, {}])
+            ]
+            definition = graph.definition()
+            assert definition == {
+                "StartAt": names[0],
+                "States": dict(zip(names, expected, strict=True)),
+            }
+            assert [*definition["States"]] == names

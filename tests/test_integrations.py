@@ -2,7 +2,9 @@
 of every one of some services' botocore models."""
 
 import itertools
+import json
 import re
+from collections.abc import Callable
 
 import pytest
 from botocore import xform_name
@@ -13,9 +15,11 @@ from sfnx.integrations import (
     Integration,
     Operation,
     ResourceError,
+    arguments,
     arn_service,
     called,
     check_service_name,
+    integration_of,
     java_error,
     java_exception_name,
     java_pascal,
@@ -23,16 +27,19 @@ from sfnx.integrations import (
     java_words,
     near,
     no_service,
+    operation_names,
     optimized_integration,
     optimized_resource,
     pascal,
+    required,
     sdk_integration,
     sdk_member,
     sdk_resource,
     sdk_service_name,
+    shape_type,
 )
 from sfnx.integrations_service import sdk_service
-from sfnx.jsontypes import Type
+from sfnx.jsontypes import ARRAY, BOOLEAN, NUMBER, OBJECT, STRING, Type, of
 
 # Services as aws.sdk and aws.optimized spell them, whose names, IDs and
 # models differ from one another in every way there is.
@@ -498,3 +505,142 @@ def test_a_result_that_holds_itself_is_typed_to_a_bounded_depth():
     assert item.values.field("S").kind == "string"
     # The bytes of a blob are given as JSONata cannot type them.
     assert item.values.field("B") is None
+
+
+@pytest.mark.parametrize("service", SDK)
+def test_an_operation_is_named_with_its_first_letter_in_lowercase(service):
+    model = model_of(service)
+    found = operation_names(model)
+    assert [*found.values()] == [*model.operation_names]
+    for action, name in found.items():
+        assert action[0].islower()
+        assert (action[0].upper(), action[1:]) == (name[0], name[1:])
+
+
+def typed(shapes: dict[str, dict[str, object]], shape: str) -> ServiceModel:
+    """A service with one operation, which takes the shape and gives it."""
+    operation = {"name": "DoIt", "http": {}, "input": {"shape": shape}}
+    operation["output"] = {"shape": shape}
+    bare = {"name": "Bare", "http": {}}
+    described = {"metadata": {}, "operations": {"DoIt": operation, "Bare": bare}}
+    return ServiceModel({**described, "shapes": shapes})
+
+
+# The members of a structure, those it needs among them, and one whose token
+# the SDKs fill in where it is left out.
+MEMBERS = {
+    "ACL": {"shape": "Text"},
+    "awsvpcId": {"shape": "Text"},
+    "Token": {"shape": "Text", "idempotencyToken": True},
+}
+
+
+def test_the_keys_of_the_arguments_are_the_members_as_they_are_spelled():
+    spells = {sdk_member: ["Acl", "AwsvpcId", "Token"]}
+    spells[pascal] = ["ACL", "AwsvpcId", "Token"]
+    spells[str.upper] = ["ACL", "AWSVPCID", "TOKEN"]
+    for size in range(4):
+        for needed in itertools.combinations(MEMBERS, size):
+            shape = {"type": "structure", "members": MEMBERS, "required": [*needed]}
+            model = typed({"In": shape, "Text": {"type": "string"}}, "In")
+            operation = model.operation_model("DoIt")
+            for spell, spelled in spells.items():
+                names = dict(zip(MEMBERS, spelled, strict=True))
+                assert arguments(operation, spell) == set(spelled)
+                assert required(operation, spell) == {names[name] for name in needed}
+                # One without an input takes none.
+                bare = model.operation_model("Bare")
+                assert arguments(bare, spell) == required(bare, spell) == frozenset()
+
+
+# The scalars of botocore's models, and what each is in JSON. A blob and a
+# timestamp are written in more than one way.
+SCALARS = {
+    "string": of(STRING),
+    "integer": of(NUMBER),
+    "long": of(NUMBER),
+    "float": of(NUMBER),
+    "double": of(NUMBER),
+    "boolean": of(BOOLEAN),
+    "blob": None,
+    "timestamp": None,
+}
+Held = tuple[dict[str, object], Callable[[Type | None], Type]]
+HOLDERS: list[Held] = [
+    (
+        {"type": "list", "member": {"shape": "Inner"}},
+        lambda inner: of(ARRAY, items=inner),
+    ),
+    (
+        {"type": "map", "key": {"shape": "Key"}, "value": {"shape": "Inner"}},
+        lambda inner: of(OBJECT, values=inner),
+    ),
+    (
+        {
+            "type": "structure",
+            "members": {"SSId": {"shape": "Inner"}, "b": {"shape": "Key"}},
+        },
+        lambda inner: Type(
+            frozenset({OBJECT}), fields=(("SsId", inner), ("B", of(STRING)))
+        ),
+    ),
+]
+
+
+def renamed_inner(shape: dict[str, object], inner: str) -> dict[str, object]:
+    return json.loads(json.dumps(shape).replace("Inner", inner))
+
+
+def test_a_shape_is_typed_as_json_writes_it_at_every_level():
+    for (scalar, kind), (outer, one), (middle, other) in itertools.product(
+        SCALARS.items(), HOLDERS, HOLDERS
+    ):
+        shapes = {
+            "Key": {"type": "string"},
+            "Leaf": {"type": scalar},
+            "Middle": renamed_inner(middle, "Leaf"),
+            "Outer": renamed_inner(outer, "Middle"),
+        }
+        model = typed(shapes, "Outer")
+        expected = {"Leaf": kind, "Middle": other(kind), "Outer": one(other(kind))}
+        for name, declared in expected.items():
+            assert shape_type(model.shape_for(name), 0, sdk_member) == declared
+    assert shape_type(None, 0, sdk_member) is None
+
+
+def test_a_shape_that_holds_itself_is_typed_to_the_same_depth_from_any_level():
+    for holder, _ in HOLDERS:
+        shapes = {"Key": {"type": "string"}, "Self": renamed_inner(holder, "Self")}
+        shape = typed(shapes, "Self").shape_for("Self")
+        depths = [depth(shape_type(shape, level, sdk_member)) for level in range(9)]
+        # Each level further in leaves one less, down to nothing known.
+        assert depths[0] > 3 and depths[-1] == 0
+        for one, other in itertools.pairwise(depths):
+            assert other == max(one - 1, 0)
+
+
+@pytest.mark.parametrize("service", ["dynamodb", "sqs", "sfn"])
+def test_an_integration_says_what_its_operation_takes_and_gives(service):
+    model = model_of(service)
+    for name, kind, pattern in itertools.product(
+        model.operation_names, ["sdk", "optimized"], PATTERNS
+    ):
+        spell = sdk_member if kind == "sdk" else pascal
+        operation = model.operation_model(name)
+        found = integration_of(kind, model, name, "callIt", pattern)
+        assert (found.kind, found.name, found.pattern) == (kind, "callIt", pattern)
+        members = operation.input_shape.members
+        assert found.allowed == {spell(member) for member in members}
+        needed = operation.input_shape.required_members
+        assert found.required == {spell(member) for member in needed}
+        # The keys at each level are those of its type.
+        assert found.arguments is not None and found.arguments.fields is not None
+        assert {key for key, _ in found.arguments.fields} == found.allowed
+        # Only a call that ends with the operation gives what it does.
+        given = operation.output_shape
+        if pattern or given is None:
+            assert found.result is None
+        else:
+            assert found.result is not None and found.result.fields is not None
+            keys = [spell(member) for member in given.members]
+            assert [key for key, _ in found.result.fields] == keys

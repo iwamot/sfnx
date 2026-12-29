@@ -2091,3 +2091,159 @@ def test_a_regular_expression_is_read_as_step_functions_reads_it():
     # One that is not read says so before anything runs.
     with pytest.raises(testing.Unsupported):
         output("false ? $contains('é', /\\p{L}/) : 1")
+
+
+def test_a_timeout_is_a_whole_number_of_seconds_step_functions_takes():
+    taken = [0, 1, 60, 99_999_998, 99_999_999]
+    refused = [100_000_000, 1e8, 1e300, 0.5, 99_999_998.5, -1, -1.0, None, True, False]
+    refused += ["", "1", "あ", *NESTED]
+    for field in ["TimeoutSeconds", "HeartbeatSeconds"]:
+        for seconds in taken:
+            for given in [seconds, float(seconds)]:
+                if (field, seconds) in TIMED_OUT:
+                    # It has passed already.
+                    with pytest.raises(testing.Failure) as failure:
+                        testing.limited(field, given)
+                    assert failure.value.error == "States.Timeout"
+                else:
+                    assert testing.limited(field, given) is None
+        for given in refused:
+            before = copy.deepcopy(given)
+            with pytest.raises(testing.Failure) as failure:
+                testing.limited(field, given)
+            assert failure.value.error == "States.QueryEvaluationError"
+            assert str(failure.value.cause).startswith(f"{field} is ")
+            assert given == before
+
+
+def test_an_error_or_a_cause_is_a_string():
+    for field in ["Error", "Cause"]:
+        for given in ["", "a", "入力", "{% x"]:
+            assert testing.text(field, given) == given
+        for given in [None, True, 0, 1.5, *NESTED]:
+            with pytest.raises(testing.Failure) as failure:
+                testing.text(field, given)
+            assert failure.value.error == "States.QueryEvaluationError"
+            assert (
+                failure.value.cause == f"{field} is {json.dumps(given)}, not a string"
+            )
+
+
+def test_the_first_field_that_is_not_run_is_named_with_its_place():
+    allowed = frozenset({"Type", "Next"})
+    for size in range(4):
+        for keys in itertools.permutations(["Type", "Next", "InputPath", "é"], size):
+            found = dict.fromkeys(keys)
+            others = [key for key in keys if key not in allowed]
+            if not others:
+                assert testing.check_fields("s", found, allowed) is None
+                continue
+            with pytest.raises(testing.Unsupported) as raised:
+                testing.check_fields("s", found, allowed)
+            assert str(raised.value) == f"s: {others[0]} is not run by sfnx.testing"
+
+
+def test_the_output_of_a_failed_execution_is_its_failure():
+    for error, cause in itertools.product(["E", "States.Timeout"], ["", "why", "理由"]):
+        failed = testing.Execution((), (), failure=testing.Failure(error, cause))
+        with pytest.raises(testing.Failure) as failure:
+            _ = failed.output
+        assert (failure.value.error, failure.value.cause) == (error, cause)
+
+
+# A call that leaves the first argument to the context, and one that writes it.
+LEFT_OUT: dict[str, tuple[list[object], list[object]]] = {
+    "string": ([], ["a"]),
+    "decodeUrlComponent": ([], ["a"]),
+    "base64decode": ([], ["YQ=="]),
+    "formatNumber": (["0"], [1, "0"]),
+    "fromMillis": (["[Y]"], [1, "[Y]"]),
+}
+
+
+def test_a_replaced_function_is_called_with_the_context_where_it_is_left_out():
+    assert LEFT_OUT.keys() == testing.DIFFERING.keys()
+    for (name, (left, written)), context in itertools.product(
+        LEFT_OUT.items(), ["context", 5, NULL, None]
+    ):
+        function = testing.Replaced(name, lambda *given: given)
+        # What the built-in's signature refuses is the function's to refuse.
+        wrong: list[object] = [[], {}, 1, "a"]
+        for args, first in [(left, (context,)), (written, ()), (wrong, ())]:
+            before = copy.deepcopy(args)
+            assert function.call(context, args) == (*first, *before), name
+            assert args == before
+
+
+def test_a_function_that_fails_on_null_fails_at_the_place_of_the_null():
+    """Every position it fails in, as measured, whatever is beside it."""
+    for name, positions in testing.NO_NULL.items():
+        function = testing.NullRead(name)
+        for position in positions:
+            args: list[object] = [1] * TAKES[name]
+            args[position - 1] = NULL
+            said = rejects(function.call, "context", args)
+            assert f'Argument {position} of function "{name}"' in said
+
+
+def test_null_is_one_item_to_a_function_of_an_array():
+    items: list[object] = [[], [1], [NULL], [1, "a", NULL]]
+    for given in [NULL, *items]:
+        array = [NULL] if given is NULL else given
+        assert isinstance(array, list)
+        before = list(array)
+        assert testing.NullRead("count").call(None, [given]) == len(array)
+        assert testing.NullRead("reverse").call(None, [given]) == array[::-1]
+        zipped = testing.NullRead("zip").call(None, [given, [1, 2]])
+        assert zipped == [list(pair) for pair in zip(array, [1, 2], strict=False)]
+        assert array == before
+
+
+def test_only_strings_alone_or_numbers_alone_are_sorted_without_a_function():
+    values: list[object] = [2, 1.5, "b", "a", NULL, True]
+    function = testing.NullRead("sort")
+    for size in range(4):
+        for items in itertools.product(values, repeat=size):
+            kinds = {testing.is_number(v) or type(v) for v in items}
+            for rest in [[], [None]]:
+                given = [list(items), *rest]
+                if size < 2:
+                    assert function.call(None, given) == [*items]
+                elif kinds in ({True}, {str}):
+                    assert function.call(None, given) == sorted(items)
+                else:
+                    assert "D3070" in rejects(function.call, None, given)
+
+
+def test_a_later_item_goes_before_an_earlier_one_only_where_the_function_says():
+    said = {
+        "$a > $b": lambda a, b: a > b,
+        "$a < $b": lambda a, b: a < b,
+        "true": lambda a, b: True,
+        "false": lambda a, b: False,
+    }
+    for code, says in said.items():
+        compare = testing.in_order(
+            jsonata.Jsonata(f"function($a, $b) {{ {code} }}").evaluate(None)
+        )
+        for earlier, later in itertools.product([1, 2, 3], repeat=2):
+            assert (compare(later, earlier) < 0) == says(earlier, later)
+            assert compare(later, earlier) <= 0
+
+
+def test_a_text_that_is_no_number_or_time_fails_and_is_named():
+    number, time = testing.Cast("number"), testing.Cast("toMillis")
+    texts = {"0": 0, "-1.5": -1.5, "1e3": 1000, "0x1F": 31}
+    for text, value in texts.items():
+        assert number.call("a", [text]) == value
+    for text in ["a", "", " ", "0xzz", "1,5", "é", 'q"']:
+        written = json.dumps(text, ensure_ascii=False)
+        said = rejects(number.call, None, [text])
+        assert f"D3030: Unable to cast value to a number: {written}" in said
+        assert f"Given {written}" in rejects(time.call, None, [text])
+    for days in [0, 1, 20_454]:
+        moment = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=days)
+        written = moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        assert time.call(None, [written]) == days * 86_400_000
+    assert 'Argument 1 of function "toMillis"' in rejects(time.call, None, [NULL])
+    assert 'Argument 2 of function "toMillis"' in rejects(time.call, None, ["a", NULL])

@@ -3,6 +3,7 @@ small machines and graphs built at random or in full. A pass keeps what the
 machine does: the local runner gives the same output and the same calls before
 it and after it."""
 
+import ast
 import copy
 import itertools
 import json
@@ -17,6 +18,7 @@ from sfnx.compiler import (
     Draft,
     Pass,
     Refusal,
+    Scope,
     Way,
     assign_before,
     assigned,
@@ -51,6 +53,7 @@ from sfnx.compiler import (
     live_reads,
     loose_expressions,
     merge_choices,
+    optimize,
     put_in_place,
     reached,
     reached_without,
@@ -74,6 +77,7 @@ from sfnx.compiler import (
     then,
     thread_choices,
     thread_first_rounds,
+    threaded,
     turned_test,
     unreachable,
     variables_read,
@@ -94,8 +98,10 @@ from sfnx.compiler import (
     written_value,
 )
 from sfnx.expressions import ADD, Expr, expression
+from sfnx.graph import Graph
 from sfnx.legality import Reject, expressions_in
 from sfnx.locations import PREFIX
+from sfnx.module import module
 from sfnx.syntax import names_read
 from tests.machines import INPUT, Picks, drafted, graphs, machine
 
@@ -1297,3 +1303,50 @@ def test_a_turned_rule_does_the_same():
     found = with_last_rule_turned(draft, "one", f"{{% {INPUT}.n <= 1 %}}")
     assert does(after_move(definition, found)) == does(definition)
     assert (found.past("one", 0), found.past("one", 1)) == ({"y"}, {"x"})
+
+
+@pytest.mark.parametrize("first_rounds", [False, True])
+def test_transitions_go_past_every_choice_known_on_the_way(first_rounds):
+    """The machine does the same, no state is left that nothing leads to, and
+    there is nothing more to go past."""
+    changed = 0
+    for seed in range(200):
+        definition = machine(seed)
+        given = drafted(from_asl(definition))
+        before = snapshot(given.definition())
+        found, _ = threaded(given, first_rounds)
+        assert emitted(given.definition()) == before
+        after = emitted(found.definition())
+        assert isinstance(after, dict)
+        assert does({**definition, **after}) == does(definition), seed
+        assert unreachable(after) == []
+        assert emitted(threaded(found, first_rounds)[0].definition()) == after
+        changed += after != emitted(given.definition())
+    assert changed > 5
+
+
+def test_an_optimized_machine_does_the_same_and_has_nothing_left_to_rewrite():
+    changed = 0
+    for seed in range(120):
+        definition = machine(seed)
+        given = from_asl(definition)
+        assert isinstance(given, dict)
+        before = snapshot(given)
+        read = module(ast.parse(""), "")
+        scope = Scope(Graph(), {}, read, set(), set(), set(), set(), set())
+        scope.enclosing = dict.fromkeys(definition["States"], ())
+        for scope.checking in [False, True]:
+            found = optimize(given, scope)
+            assert snapshot(given) == before
+            after = emitted(found)
+            assert isinstance(after, dict)
+            assert does({**definition, **after}) == does(definition), seed
+            assert unreachable(after) == []
+            assert len(after["States"]) <= len(definition["States"])
+            changed += after["States"] != definition["States"]
+            if "again" in definition["States"]:
+                # Each time a machine is optimized takes one round of a loop.
+                continue
+            scope.enclosing |= dict.fromkeys(after["States"], ())
+            assert emitted(optimize(from_asl(after), scope)) == after, seed
+    assert changed > 5

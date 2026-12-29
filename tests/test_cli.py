@@ -1,9 +1,12 @@
 """The sfnx command run from end to end: real files in, what it prints, writes
 and exits with out."""
 
+import itertools
 import json
 
-from sfnx.cli import INSTRUCTIONS, main
+import pytest
+
+from sfnx.cli import INSTRUCTIONS, main, parser
 
 SOURCE = "from sfnx import state_machine\n\n\n@state_machine\ndef {name}(input):\n    return 1\n"
 
@@ -173,3 +176,41 @@ def test_source_locations_name_the_path_it_was_given(tmp_path, capsys, monkeypat
     )
     assert main(["compile", "app.py"]) == 0
     assert "sfnx-source" not in capsys.readouterr().out
+
+
+def test_the_options_of_a_command_are_read_wherever_they_are():
+    commands = {
+        "compile": [["--source-locations"], ["-o", "out/"]],
+        "placeholders": [["--envsubst"]],
+    }
+    given = {"compile": {"output": None, "source_locations": False}}
+    given["placeholders"] = {"envsubst": False}
+    says = {
+        "--source-locations": ("source_locations", True),
+        "--envsubst": ("envsubst", True),
+        "-o": ("output", "out/"),
+        "--output": ("output", "out/"),
+    }
+    for command, options in commands.items():
+        for size in range(len(options) + 1):
+            for parts in itertools.permutations([*options[:size], ["é.py"]]):
+                for long in [False, True]:
+                    words = [word for part in parts for word in part]
+                    if long:
+                        words = [{"-o": "--output"}.get(word, word) for word in words]
+                    read = vars(parser().parse_args([command, *words]))
+                    expected = {"command": command, "source": "é.py"}
+                    expected |= {"instructions": False, **given[command]}
+                    expected |= dict(says[word] for word in words if word in says)
+                    assert read == expected, words
+
+
+def test_a_call_that_is_wrong_is_refused(capsys):
+    wrong = [["compile"], ["placeholders"], ["build", "a.py"], ["--none"]]
+    wrong += [["compile", "a.py", "-o"], ["compile", "a.py", "--envsubst"]]
+    wrong += [["compile", "a.py", "b.py"], ["placeholders", "a.py", "-o", "b"]]
+    for words in wrong:
+        with pytest.raises(SystemExit) as raised:
+            parser().parse_args(words)
+        assert raised.value.code == 2, words
+        assert "usage: sfnx" in capsys.readouterr().err

@@ -2,6 +2,8 @@
 
 import copy
 import itertools
+import time
+from datetime import UTC, datetime
 
 import pytest
 
@@ -134,3 +136,13 @@ def test_distributed_map_calls_the_function_with_every_item_once_in_order():
     for result in [None, {}]:
         with pytest.raises(NotImplementedError, match="runs in Step Functions"):
             sfnx.distributed_map(called, source={}, result=result)
+
+
+def test_wait_returns_at_once_whatever_it_waits_for():
+    far = datetime(9999, 1, 1, tzinfo=UTC)
+    started = time.monotonic()
+    for seconds in [0, 1, 0.5, 99_999_999]:
+        assert sfnx.wait(seconds) is None
+    for until in [far, "9999-01-01T00:00:00Z", "2000-01-01T00:00:00Z"]:
+        assert sfnx.wait(until=until) is None
+    assert time.monotonic() - started < 0.5
