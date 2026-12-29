@@ -43,6 +43,7 @@ from sfnx.expressions import (
 )
 from sfnx.integrations import (
     HTTP_METHODS,
+    PARTITION,
     Integration,
     ResourceError,
 )
@@ -4299,7 +4300,7 @@ def called_target(resource: str, arguments: object) -> str | None:
     written. A value read at run time, or a ${...} placeholder filled in at
     deployment, names nothing a reader knows, so the action alone names the
     state."""
-    operation = resource.removeprefix("arn:aws:states:::").removeprefix("aws-sdk:")
+    operation = re.sub(rf"{PARTITION}:states:::(?:aws-sdk:)?", "", resource)
     service, _, action = operation.partition(":")
     action = action.split(".", 1)[0]
     argument = TARGETS.get((service, action))
