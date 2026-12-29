@@ -563,6 +563,7 @@ EXACT = 2**53
 CONSTANT_FUNCTIONS = frozenset({"count", "exists", "not", "boolean", "append", "type"})
 ARITHMETIC = frozenset({"+", "-", "*", "/", "%"})
 ORDER = frozenset({"<", ">", "<=", ">="})
+SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def constant(code: str) -> tuple[bool, object]:
@@ -608,9 +609,11 @@ def closed(node: Parser.Symbol, strings: bool) -> bool:
         assert isinstance(node.value, (int, float))
         return abs(node.value) < EXACT
     if kind == "string":
-        # A placeholder, which the deployment writes another text in place of.
+        # A placeholder, which the deployment writes another text in place of,
+        # or the escapes of a surrogate pair, which jsonata-python reads as two
+        # characters and JSONata as one.
         assert isinstance(node.value, str)
-        return "${" not in node.value
+        return "${" not in node.value and SURROGATE.search(node.value) is None
     if kind == "value":
         return True
     if kind == "binary":
