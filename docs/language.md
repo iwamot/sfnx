@@ -550,7 +550,7 @@ def settle(input):
 
 ## Wait and the Context Object
 
-`wait(10)` is `Seconds` (0 to 99,999,999) and `wait(until="2026-09-13T01:59:00Z")` is `Timestamp` (RFC 3339 with an uppercase `T` and `Z`); either may be an expression. `until=` also takes a datetime, which is written as the timestamp text: `wait(until=datetime.now() + timedelta(hours=1))`.
+`wait(10)` is `Seconds` (0 to 99,999,999) and `wait(until="2026-09-13T01:59:00Z")` is `Timestamp` (RFC 3339 with an uppercase `T` and `Z`, or a text with a `${Name}` placeholder, which is passed as written); either may be an expression. `until=` also takes a datetime, which is written as the timestamp text: `wait(until=datetime.now() + timedelta(hours=1))`.
 
 `context["Execution"]["Id"]` reads `$states.context.Execution.Id`, with types for the documented fields: `Execution` (`Id`, `Input`, `Name`, `RoleArn`, `StartTime`, `RedriveCount`, `RedriveTime`), `State` (`EnteredTime`, `Name`, `RetryCount`), `StateMachine` (`Id`, `Name`) and `Task` (`Token`). Unknown keys are rejected. `Map.Item` is rejected because a map passes the item and index to its function.
 
