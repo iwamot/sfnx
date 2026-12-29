@@ -8,6 +8,7 @@ import json
 import math
 import operator
 import re
+from typing import cast
 
 import jsonata
 import pytest
@@ -51,6 +52,7 @@ from sfnx.expressions import (
 from sfnx.jsontypes import (
     ARRAY,
     BOOLEAN,
+    CONTEXT,
     NULL,
     NUMBER,
     OBJECT,
@@ -59,7 +61,7 @@ from sfnx.jsontypes import (
     of,
 )
 from sfnx.syntax import Sensitivity
-from sfnx.testing import Failure, evaluate
+from sfnx.testing import Failure, evaluate, execution_context
 
 VALUES: dict[str, object] = {
     "n": 3,
@@ -576,6 +578,38 @@ def test_a_field_is_the_value_under_the_key():
     typed = Type(frozenset({OBJECT}), fields=(("k", of(NUMBER)),))
     assert field(expression("$o", type=typed), "k").type == of(NUMBER)
     assert field(expression("$o", type=typed), "x").type is None
+
+
+def test_a_field_of_the_context_is_never_undefined_where_every_state_reads_it_alike():
+    # The Context Object as an Express and a redriven Standard execution have
+    # it, in two states each.
+    express = execution_context({"k": 1}, "then")
+    standard = execution_context(None, "then")
+    about = {name: dict(cast(dict, value)) for name, value in express.items()}
+    del about["Execution"]["RedriveCount"]
+    redriven = {**cast(dict, standard["Execution"]), "RedriveTime": "later"}
+    executions = [about, {**standard, "Execution": redriven}]
+    # Each state is entered at a time of its own.
+    contexts = [
+        [
+            {**held, "State": {"Name": "a", "EnteredTime": "then"}},
+            {**held, "State": {"Name": "b", "EnteredTime": "later", "RetryCount": 0}},
+        ]
+        for held in executions
+    ]
+    root = expression("$states.context", type=CONTEXT)
+    for part, held in CONTEXT.fields or ():
+        for key, _ in (held.fields if held else None) or ():
+            found = field(field(root, part), key)
+            alike = all(
+                key in one.get(part, {}) and one[part].get(key) == other[part].get(key)
+                for one, other in contexts
+            )
+            assert found.defined == alike
+            assert not alike or found.total
+            # Only of the Context Object itself.
+            named = field(expression(f"${part}", type=held), key)
+            assert not named.defined
 
 
 def test_an_index_counts_from_either_end():
