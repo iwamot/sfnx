@@ -26,6 +26,7 @@ from jsonata.functions import Functions
 from jsonata.parser import Parser
 from jsonata.utils import Utils
 
+from sfnx import regex
 from sfnx.syntax import readable
 
 EXCEEDED = "The specified tolerated failure threshold was exceeded"
@@ -455,7 +456,9 @@ def check_expressions(where: str, template: object, allowed: frozenset[str]) -> 
             check_expressions(where, value, allowed)
     elif (code := expression(template)) is not None:
         try:
-            parsed = jsonata.Jsonata(readable(code)).ast
+            parsed = jsonata.Jsonata(readable(code), regex.engine).ast
+        except regex.Unread as exc:
+            raise Unsupported(f"{where}: {exc}") from exc
         except (jsonata.JException, IndexError) as exc:
             raise InvalidDefinition(
                 f"{where}: {code.strip()} does not parse: {exc}"
@@ -503,7 +506,7 @@ def expression(template: object) -> str | None:
 def evaluate(code: str, variables: Mapping[str, object], states: object) -> object:
     """jsonata-python reads a Python None as undefined, so JSON null goes in as
     its null value, and an undefined result fails as it does in Step Functions."""
-    expression = jsonata.Jsonata(readable(code))
+    expression = jsonata.Jsonata(readable(code), regex.engine)
     expression.set_output_convert_nulls(False)
     # Step Functions has no $eval, so its name is as any that is not defined.
     expression.assign("eval", None)
