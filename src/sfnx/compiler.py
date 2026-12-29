@@ -2254,6 +2254,8 @@ class Scope:
             if arguments:
                 batcher["BatchInput"] = arguments
             state["ItemBatcher"] = batcher
+            if items_node is not None and may_be_a_dict(items):
+                state["ItemSelector"] = expression("$states.context.Map.Item.Value")
         else:
             selector: dict[str, object] = {
                 parameters[0]: expression("$states.context.Map.Item.Value"),
@@ -3341,6 +3343,13 @@ def item_type_of(name: str, items: Expr, node: ast.expr) -> Type | None:
             node,
         )
     return items.type.items
+
+
+def may_be_a_dict(items: Expr) -> bool:
+    """Whether the items a distributed map is given may be a dict at run time.
+    A batch holds each entry of one as its Key and Value where no ItemSelector
+    takes the value (measured), and the function is given the values."""
+    return items.type is None or OBJECT in items.type.kinds
 
 
 def child_reads(
