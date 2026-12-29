@@ -97,6 +97,31 @@ MEASURED = [
     (r"a{0}b?a", "a", "_"),
     (r"a+", "", ""),
 ]
+# A pattern that can match nothing, a text, and its matches there, or None where
+# Step Functions fails to find them.
+REPEATED = [
+    ("a*", "ab", None),
+    ("a*", "ba", None),
+    ("a*", "", [""]),
+    ("b*", "ab", None),
+    ("(a|b)*", "ab", ["ab"]),
+    ("(a|b)*", "", [""]),
+    ("|a", "ab", None),
+    ("a?", "b", None),
+    ("a?", "aab", None),
+    ("(?:)", "ab", None),
+    ("^", "ab", None),
+    ("^", "", [""]),
+    ("$", "ab", [""]),
+    (r"\b", "b", None),
+    ("b*$", "abb", ["bb"]),
+    ("a*(X|$)", "aXa", ["aX", "a"]),
+    ("a|$", "ab", None),
+    ("b|$", "ab", ["b"]),
+    ("b|$", "aba", None),
+    ("^a", "aa", ["a"]),
+    (r"\ba", "aab", ["a"]),
+]
 # Patterns Step Functions takes, or may take, that are not read here.
 UNREAD = [
     r"[[:alpha:]]",
@@ -192,6 +217,71 @@ def test_a_pattern_matches_what_it_does_in_step_functions(pattern, text, given):
             compiled.search(text)
     else:
         assert compiled.sub("_", text) == given
+
+
+@pytest.mark.parametrize(("pattern", "text", "given"), REPEATED)
+def test_the_matches_in_a_text_are_those_step_functions_finds(pattern, text, given):
+    compiled = regex.engine(pattern, NO_FLAGS)
+    # Whether there is a match at all is told even where finding all fails.
+    assert compiled.search(text) is not None
+    if given is None:
+        for match in [
+            lambda: list(compiled.finditer(text)),
+            lambda: compiled.sub("_", text),
+            lambda: compiled.split(text),
+        ]:
+            with pytest.raises(jsonata.JException):
+                match()
+    else:
+        assert [match[0] for match in compiled.finditer(text)] == given
+
+
+def test_matches_and_what_is_apart_from_them_make_up_the_text():
+    patterns = ["a", "b+", "(a)(b)?", "a|$", "$", "b*$", "(a|b|c)*", "c"]
+    for pattern in patterns:
+        compiled = re.compile(pattern)
+        for size in range(5):
+            for text in map("".join, itertools.product("abc", repeat=size)):
+                try:
+                    found = list(regex.matches(compiled, text))
+                except jsonata.JException:
+                    assert compiled.fullmatch("") is not None
+                    continue
+                between = regex.apart(text, found)
+                assert len(between) == len(found) + 1
+                pieces = itertools.zip_longest(between, (m[0] for m in found))
+                assert "".join(p for pair in pieces for p in pair if p) == text
+                if compiled.fullmatch("") is None:
+                    spans = [match.span() for match in compiled.finditer(text)]
+                    assert [match.span() for match in found] == spans
+
+
+def test_a_replacement_reads_the_groups_and_a_count_leaves_the_rest():
+    compiled = regex.engine("(a)|(b)", NO_FLAGS)
+    assert compiled.sub(r"[\1\2]", "cab") == "c[a][b]"
+    assert compiled.sub(lambda match: match[0].upper(), "cab") == "cAB"
+    assert compiled.sub("_", "cab", 1) == "c_b"
+    # What a group matched is not among the parts.
+    assert compiled.split("cacbc") == ["c", "c", "c"]
+    assert compiled.split("cacbc", 1) == ["c", "cbc"]
+
+
+def test_no_match_is_looked_for_beyond_the_one_after_those_asked_for():
+    # An a at a time, and then nothing, which fails.
+    for size, count in itertools.product(range(1, 5), range(6)):
+        compiled = regex.engine("a|$", NO_FLAGS)
+        text = "a" * size + "b"
+        given = "_" * count + text[count:]
+        if 0 < count < size:
+            assert compiled.sub("_", text, count) == given
+            assert compiled.split(text, count) == [""] * count + [text[count:]]
+        else:
+            for match in [
+                lambda c=compiled, t=text, n=count: c.sub("_", t, n),
+                lambda c=compiled, t=text, n=count: c.split(t, n),
+            ]:
+                with pytest.raises(jsonata.JException):
+                    match()
 
 
 def test_a_pattern_out_of_the_syntax_fails_when_it_is_matched():
