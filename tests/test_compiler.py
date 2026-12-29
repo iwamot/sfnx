@@ -439,21 +439,32 @@ def test_the_seconds_of_a_wait_are_whole_and_within_what_it_takes():
         rejects(lambda v=value: check_seconds(v, node), "order['delay'] is ")
 
 
-def test_a_timestamp_written_in_a_wait_is_in_utc():
+def test_a_timestamp_written_in_the_source_is_in_utc():
     dates, times = ["2026-09-13", "2026-9-13"], ["01:59:00", "01:59:00.5", "01:59"]
     for date, between, time, zone in itertools.product(
         dates, "Tt ", times, ["Z", "z", "", "+09:00"]
     ):
         moment = f"{date}{between}{time}{zone}"
         good = date == dates[0] and time in times[:2] and between + zone == "TZ"
-        node = parsed(repr(moment))
-        if good:
-            check_timestamp(literal(moment), node)
-        else:
-            rejects(
-                lambda n=node, m=moment: check_timestamp(literal(m), n),
-                "UTC with T and Z",
-            )
+        # In the call, or outside it under a name.
+        for node in [parsed(repr(moment)), parsed("WHEN")]:
+            if good:
+                check_timestamp(literal(moment), node)
+            else:
+                rejects(
+                    lambda n=node, m=moment: check_timestamp(literal(m), n),
+                    "UTC with T and Z",
+                )
+    # What a deployment fills in is not known yet.
+    for text in ["${When}", "${Date}T01:59:00Z", "2026-09-13T${Time}"]:
+        for node in [parsed(repr(text)), parsed("WHEN")]:
+            check_timestamp(literal(text), node)
+    # A text written in the call is no expression, whatever it looks like.
+    template = "{% $now() %}"
+    rejects(
+        lambda: check_timestamp(literal(template), parsed(repr(template))),
+        "UTC with T and Z",
+    )
     node = parsed("order['at']")
     for kind in [None, of(STRING)]:
         check_timestamp(expression("$x", type=kind), node)
@@ -717,7 +728,8 @@ def test_a_call_gives_each_parameter_what_python_gives_it():
 
 
 def test_a_function_reads_from_its_module_what_it_cannot_run_without():
-    defaults = ["1", "k", "k + m", "[k, {'x': m}]"]
+    defaults = ["1", "k", "k + m", "[k, {'x': m}]", "[i + k for i in [1]]"]
+    defaults += ["[[i, j] for i in [k] for j in [i]]", "[i for i in [1]] + [m]"]
     bodies = ["return a", "return a + g", "a = b; return a", "return (lambda: g)()"]
     bodies += ["return [g + i for i in [h]]", "g = 1; return g"]
     for default, line in itertools.product(defaults, bodies):

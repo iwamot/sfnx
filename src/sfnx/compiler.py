@@ -35,6 +35,7 @@ from sfnx.expressions import (
     template_of,
     variable,
     written,
+    written_scalar,
 )
 from sfnx.expressions import field as step
 from sfnx.expressions import index as index_expr
@@ -3564,10 +3565,12 @@ def check_seconds(value: Expr, node: ast.expr) -> None:
 
 
 def check_timestamp(value: Expr, node: ast.expr) -> None:
-    """The timestamp of a Wait is one it takes where the call writes it out,
+    """The timestamp of a Wait is one it takes where the source writes it out,
     or an expression that may give a string."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        if not TIMESTAMP.fullmatch(node.value):
+    text = node.value if isinstance(node, ast.Constant) else written_scalar(value)
+    if isinstance(text, str):
+        # The deployment fills in the text of a placeholder.
+        if "${" not in text and not TIMESTAMP.fullmatch(text):
             raise CompileError(
                 "Wait timestamps are UTC with T and Z: "
                 'wait(until="2026-09-13T01:59:00Z")',
@@ -3870,12 +3873,12 @@ def given_arguments(function: ast.FunctionDef, call: ast.Call) -> dict[str, ast.
 def module_reads(function: ast.FunctionDef) -> set[str]:
     """The names a function of the module may read from it, in its body or in
     the defaults of its parameters."""
-    return global_names(function) | {
-        node.id
-        for default in function.args.defaults
-        for node in ast.walk(default)
-        if isinstance(node, ast.Name)
-    }
+    # The defaults are read outside the function, so none of its own names is
+    # one of theirs.
+    given = ast.parse("def given(): ...").body[0]
+    assert isinstance(given, ast.FunctionDef)
+    given.body = [ast.Return(ast.List(function.args.defaults, ast.Load()))]
+    return global_names(function) | global_names(given)
 
 
 def global_names(function: ast.FunctionDef) -> set[str]:
