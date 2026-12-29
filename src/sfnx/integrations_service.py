@@ -1,10 +1,11 @@
 """What a Task resource ARN calls, looked up in the service models that come with
 botocore, which are read from its files."""
 
+import os
 import re
 from functools import cache
 
-import botocore.session
+from botocore.loaders import Loader, create_loader
 from botocore.model import ServiceModel
 
 from sfnx.integrations import (
@@ -58,13 +59,16 @@ def sdk_error(service: str, name: str) -> str:
 
 
 @cache
-def session() -> botocore.session.Session:
-    return botocore.session.get_session()
+def loader() -> Loader:
+    """The reader of botocore's files. A session has one too, but reads the
+    user's AWS configuration for it and fails where that names a profile that
+    does not exist."""
+    return create_loader(os.environ.get("AWS_DATA_PATH"))
 
 
 @cache
 def services() -> dict[str, str]:
-    names = session().get_available_services()
+    names = loader().list_available_services("service-2")
     index = {name.replace("-", ""): name for name in names}
     return {**index, **SERVICES}
 
@@ -75,8 +79,9 @@ def service_ids() -> dict[str, str]:
     from. Loading every model is slow, so this is only for names not known
     otherwise."""
     index = {}
-    for name in session().get_available_services():
-        service_id = session().get_service_model(name).service_id
+    for name in loader().list_available_services("service-2"):
+        data = loader().load_service_model(name, "service-2")
+        service_id = ServiceModel(data, name).service_id
         key = re.sub(r"[^a-z0-9]", "", service_id.lower())
         index[key] = name
         index[key.removesuffix("service")] = name
@@ -85,4 +90,6 @@ def service_ids() -> dict[str, str]:
 
 def service_model(service: str) -> ServiceModel | None:
     name = services().get(service) or service_ids().get(service)
-    return session().get_service_model(name) if name else None
+    if not name:
+        return None
+    return ServiceModel(loader().load_service_model(name, "service-2"), name)

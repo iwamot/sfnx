@@ -5,7 +5,7 @@ as it is, not as a CompileError at a line of it."""
 import ast
 
 from botocore.exceptions import DataNotFoundError
-from botocore.session import Session
+from botocore.loaders import Loader
 from footfault import Failure, Patch, Result, check, run
 
 from sfnx import integrations_service
@@ -13,16 +13,14 @@ from sfnx.compiler import emitted
 from sfnx.translate import Translator
 
 ARN = "arn:aws:states:::aws-sdk:dynamodb:getItem"
-FAILURES = [
-    Failure(DataNotFoundError(data_path="dynamodb/service-2")),
-    Failure(PermissionError("no access to the data")),
-]
+NO_DATA = Failure(DataNotFoundError(data_path="dynamodb/service-2"))
+UNREADABLE = Failure(PermissionError("no access to the data"))
 DATA = [
-    Patch(Session.get_available_services, failures=FAILURES),
-    Patch(Session.get_service_model, failures=FAILURES),
+    Patch(Loader.list_available_services, failures=[UNREADABLE]),
+    Patch(Loader.load_service_model, failures=[NO_DATA, UNREADABLE]),
 ]
 CACHES = [
-    integrations_service.session.cache_clear,
+    integrations_service.loader.cache_clear,
     integrations_service.services.cache_clear,
     integrations_service.service_ids.cache_clear,
     integrations_service.integration.cache_clear,

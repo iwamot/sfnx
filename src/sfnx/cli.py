@@ -1,7 +1,9 @@
 """Compile the state machines of a Python file."""
 
 import argparse
+import contextlib
 import sys
+from collections.abc import Generator
 
 from sfnx import __version__, placeholders
 from sfnx.cli_logic import outputs
@@ -83,19 +85,21 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     root = parser()
     args = root.parse_args(argv)
-    if args.instructions:
-        print(INSTRUCTIONS)
-        return 0
-    if not args.command:
+    if not args.command and not args.instructions:
         root.print_help(sys.stderr)
         return 2
     try:
+        if args.instructions:
+            with printing():
+                print(INSTRUCTIONS, flush=True)
+            return 0
         if args.command == "placeholders":
             used = placeholders.placeholders(
                 definitions(read_source(args.source), args.source, False)
             )
             render = placeholders.envsubst if args.envsubst else placeholders.table
-            print(render(used), end="")
+            with printing():
+                print(render(used), end="", flush=True)
             return 0
         found = definitions(
             read_source(args.source), args.source, args.source_locations
@@ -123,9 +127,28 @@ def write(
     output is given."""
     for target, text in outputs(path, definitions, output):
         if target is None:
-            sys.stdout.buffer.write(text)
-            sys.stdout.flush()
+            with printing():
+                sys.stdout.buffer.write(text)
+                sys.stdout.flush()
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(text)
+            try:
+                target.write_bytes(text)
+            except OSError as exc:
+                # A write, unlike the opening before it, does not name the file.
+                exc.filename = exc.filename or str(target)
+                raise
     return 0
+
+
+@contextlib.contextmanager
+def printing() -> Generator[None]:
+    """Close the standard output where printing to it fails. What it could not
+    take would fail again as Python ends, which then ends with a code of its
+    own."""
+    try:
+        yield
+    except OSError:
+        with contextlib.suppress(OSError):
+            sys.stdout.close()
+        raise
