@@ -11,7 +11,6 @@ import hashlib
 import itertools
 import json
 import re
-import struct
 import time
 import urllib.parse
 import uuid
@@ -19,6 +18,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fractions import Fraction
 from typing import TypeGuard
 
 import jsonata
@@ -1594,17 +1594,12 @@ def written(label: object, writer: object) -> dict[str, object]:
     }
 
 
-def single(number: float) -> float:
-    """The number as 32 bits hold it."""
-    return struct.unpack("f", struct.pack("f", number))[0]
-
-
 def exceeds(failed: int, total: int, count: int, percentage: float) -> bool:
     """Whether failed items fail a distributed Map: with no threshold set, any
     failure does, and otherwise exceeding one that is set does. A threshold of 0
-    is not set, though the documentation does not say so. The percentage is
-    worked out in 32 bits, where 3 of 5 is a little over 60 (TestState;
-    measured)."""
+    is not set, though the documentation does not say so. As many
+    failures as the percentage allows do not exceed it (measured; TestState
+    says that 3 of 5 exceed 60)."""
     if not failed:
         return False
     if not count and not percentage:
@@ -1613,7 +1608,7 @@ def exceeds(failed: int, total: int, count: int, percentage: float) -> bool:
         bool(count)
         and failed > count
         or bool(percentage)
-        and single(single(failed / total) * 100) > single(percentage)
+        and failed * 100 > Fraction(str(percentage)) * total
     )
 
 

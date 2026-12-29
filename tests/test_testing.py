@@ -682,7 +682,8 @@ EXCEEDED = [
 
 
 # The fewest failures, among none, 1, 2, 3 and 5 of five items, that TestState
-# failed a Map for, by its count and percentage.
+# failed a Map for, by its count and percentage; for 60, where it fails 3 and an
+# execution does not, what the execution gave.
 FEWEST = {
     (1, 0): 2,
     (2, 0): 3,
@@ -693,47 +694,35 @@ FEWEST = {
     (0, 40.1): 3,
     (0, 0.5): 1,
     (0, 100): None,
-    (0, 60): 3,
+    (0, 60): 5,
     (1, 20): 2,
     (1, 60): 2,
     (1, 100): 2,
     (3, 0): 5,
     (3, 20): 2,
-    (3, 60): 3,
+    (3, 60): 5,
     (3, 100): 5,
 }
 
-# Failures of a total that are exactly the percentage tolerated, by whether
-# TestState failed the Map. It works the share out in 32 bits.
-AT_THE_PERCENTAGE = {
-    True: [(3, 5), (3, 10), (6, 10), (54, 100), (60, 100), (6, 20), (3, 20)],
-    False: [(1, 4), (2, 4), (3, 4), (1, 5), (2, 5), (4, 5), (1, 10), (7, 10)],
-}
 
-
-def test_failures_exceed_a_map_as_test_state_finds():
+def test_failures_exceed_a_threshold_as_step_functions_finds():
     for (count, percentage), fewest in FEWEST.items():
         for failed in [0, 1, 2, 3, 5]:
             fails = fewest is not None and failed >= fewest
             assert testing.exceeds(failed, 5, count, percentage) is fails
-    for fails, shares in AT_THE_PERCENTAGE.items():
-        for failed, total in shares:
-            percentage = 100 * failed // total
-            assert testing.exceeds(failed, total, 0, percentage) is fails
-            assert testing.exceeds(failed, total, 0, percentage + 0.1) is False
-            assert testing.exceeds(failed, total, 0, percentage - 0.1) is True
 
 
-def test_a_number_in_32_bits_is_the_nearest_they_hold():
-    for whole, power in itertools.product(range(-9, 10), range(-9, 10)):
-        held = whole * 2.0**power
-        assert testing.single(held) == held
-        # A step of 32 bits is 2**-23 of a number, one of 64 far less.
-        assert testing.single(held * (1 + 2.0**-26)) == held
-    for tenth in range(1, 1000):
-        near = testing.single(tenth / 10)
-        assert testing.single(near) == near
-        assert abs(near - tenth / 10) <= tenth / 10 * 2.0**-24
+def test_failures_that_are_just_the_percentage_are_tolerated():
+    """An execution let 3 of 5 through at 60, 2 of 5 at 40, 3 of 10 at 30 and
+    1 of 3 at 33.4, and failed 1 of 3 at 33.3."""
+    assert testing.exceeds(1, 3, 0, 33.3) is True
+    assert testing.exceeds(1, 3, 0, 33.4) is False
+    for total in range(1, 400):
+        for failed in range(1, total + 1):
+            tenths, rest = divmod(1000 * failed, total)
+            if not rest:
+                assert testing.exceeds(failed, total, 0, tenths / 10) is False
+                assert testing.exceeds(failed, total, 0, tenths / 10 - 0.05) is True
 
 
 def test_failures_exceed_what_a_map_tolerates():
