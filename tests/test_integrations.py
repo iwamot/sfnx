@@ -227,7 +227,7 @@ def test_an_arn_says_the_operation_it_calls():
         "": ("optimized", PATTERNS),
     }
     for (prefix, (kind, taken)), service, partition, pattern in itertools.product(
-        kinds.items(), ["sqs", "emrcontainers"], ["aws", "aws-cn"], [*PATTERNS, ".wait"]
+        kinds.items(), ["sqs", "emrcontainers"], PARTITIONS, [*PATTERNS, ".wait"]
     ):
         arn = f"arn:{partition}:states:::{prefix}{service}:startIt{pattern}"
         if pattern in taken:
@@ -238,19 +238,56 @@ def test_an_arn_says_the_operation_it_calls():
             called(arn)
 
 
+# The partitions of botocore, each with a region where it has Step Functions.
+PARTITIONS = {
+    "aws": "us-east-1",
+    "aws-cn": "cn-north-1",
+    "aws-eusc": "eusc-de-east-1",
+    "aws-iso": "us-iso-east-1",
+    "aws-iso-b": "us-isob-east-1",
+    "aws-iso-e": "eu-isoe-west-1",
+    "aws-iso-f": "us-isof-south-1",
+    "aws-us-gov": "us-gov-west-1",
+}
+
+
+def test_an_activity_has_any_name_create_activity_takes():
+    arn = "arn:aws:states:us-east-1:123456789012:activity:"
+    # What the API reference of CreateActivity says that a name does not have.
+    refused = {
+        *' \t\n\u3000<>{}[]?*"#%\\^|~`$&,;:/\ufffe\uffff\U0010ffff',
+        *map(chr, [*range(0x20), *range(0x7F, 0xA0)]),
+    }
+    taken = {*map(chr, range(128)), "é", "あ", "\ufffd", "\U0001f600"} - refused
+    assert taken >= set("azAZ09-_.+=@!'()")
+    for character, form in itertools.product(taken, ["{}", "a{}", "{}b", "a{}b"]):
+        name = form.format(character)
+        assert called(arn + name) == Integration("activity", name)
+    for character, form in itertools.product(refused, ["{}", "a{}", "{}b", "a{}b"]):
+        with pytest.raises(ResourceError, match="is not a Task ARN"):
+            called(arn + form.format(character))
+
+
 def test_what_is_not_the_arn_of_a_task_is_refused():
     account = "us-east-1:123456789012"
     good = {
         f"arn:aws:states:{account}:activity:my-act_1": ("activity", "my-act_1"),
         f"arn:aws:lambda:{account}:function:charge": ("function", "charge"),
-        f"arn:aws:lambda:{account}:function:charge:live": ("function", "charge"),
+        **{
+            f"arn:aws:lambda:{account}:function:charge:{qualifier}": (
+                "function",
+                "charge",
+            )
+            for qualifier in ["live", "12", "a-b_c", "$LATEST", "$LATEST.PUBLISHED"]
+        },
         "arn:aws:states:::http:invoke": ("http", "invoke"),
         "${Arn}": ("substituted", "task"),
         "arn:aws:states:::aws-sdk:${Service}:list": ("substituted", "task"),
     }
     for arn, (kind, name) in good.items():
-        for partition in ["aws", "aws-cn", "aws-us-gov"]:
-            found = called(arn.replace("arn:aws:", f"arn:{partition}:"))
+        for partition, region in PARTITIONS.items():
+            local = arn.replace("arn:aws:", f"arn:{partition}:")
+            found = called(local.replace("us-east-1", region))
             assert isinstance(found, Integration)
             assert (found.kind, found.name) == (kind, name)
         if kind != "substituted":
@@ -262,7 +299,20 @@ def test_what_is_not_the_arn_of_a_task_is_refused():
             ]:
                 with pytest.raises(ResourceError):
                     called(wrong)
-    for wrong in ["", "charge", "arn:aws:s3:::bucket", "arn:aws:states:::lambda"]:
+    function = f"arn:aws:lambda:{account}:function:charge"
+    for wrong in [
+        "",
+        "charge",
+        "arn:aws:s3:::bucket",
+        "arn:aws:states:::lambda",
+        "arn:aws-:states:::lambda:invoke",
+        "arn:awscn:states:::lambda:invoke",
+        "arn:azure:states:::lambda:invoke",
+        f"{function}:",
+        f"{function}:$latest",
+        f"{function}:$LATEST.",
+        f"{function}:$",
+    ]:
         with pytest.raises(ResourceError, match="is not a Task ARN; write one such"):
             called(wrong)
 

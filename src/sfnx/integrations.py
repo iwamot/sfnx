@@ -20,13 +20,20 @@ from botocore.model import (
 
 from sfnx.jsontypes import ARRAY, BOOLEAN, NUMBER, OBJECT, STRING, Type, of
 
-PARTITION = r"arn:aws(?:-cn|-us-gov)?"
+# aws, aws-cn, aws-eusc, aws-iso-b, aws-us-gov, ...
+PARTITION = r"arn:aws(?:-[a-z]+)*"
 SDK = re.compile(PARTITION + r":states:::aws-sdk:([a-z0-9]+):(\w+)(\.\w+(?::\d+)?)?")
 OPTIMIZED = re.compile(PARTITION + r":states:::([a-z0-9-]+):(\w+)(\.\w+(?::\d+)?)?")
-ACTIVITY = re.compile(PARTITION + r":states:[a-z0-9-]+:\d{12}:activity:([\w-]+)")
+# What CreateActivity does not take in a name (API reference).
+NOT_IN_A_NAME = r"\s<>{}\[\]?*\"#%\\^|~`$&,;:/\x00-\x1f\x7f-\x9f\ufffe\uffff\U0010ffff"
+ACTIVITY = re.compile(
+    PARTITION + rf":states:[a-z0-9-]+:\d{{12}}:activity:([^{NOT_IN_A_NAME}]+)"
+)
 HTTP = re.compile(PARTITION + r":states:::http:invoke")
 FUNCTION = re.compile(
-    PARTITION + r":lambda:[a-z0-9-]+:\d{12}:function:([\w-]+)(:[\w-]+)?"
+    PARTITION
+    + r":lambda:[a-z0-9-]+:\d{12}:function:([\w-]+)"
+    + r"(:(?:[\w-]+|\$LATEST(?:\.PUBLISHED)?))?"
 )
 PATTERNS = {"", ".sync", ".sync:2", ".waitForTaskToken"}
 
