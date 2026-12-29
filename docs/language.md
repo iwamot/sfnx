@@ -404,7 +404,7 @@ message, receipt = parallel(email, audit)
 | `source=` | `ItemReader` (`Resource`, `ReaderConfig`, `Arguments`), instead of `items` |
 | `args=` | the values the function reads besides the item; its parameters are the item and exactly these names |
 | `batch=` | `ItemBatcher` (`MaxItemsPerBatch`, `MaxInputBytesPerBatch`); the first parameter becomes the list of items, or of the values of a dict, and `args` the `BatchInput` |
-| `result=` | `ResultWriter` (`Resource`, `Arguments`, `WriterConfig`); the result is then the writer's details |
+| `result=` | `ResultWriter`: `Resource` and `Arguments` (with `Bucket` and `Prefix`), `WriterConfig`, or all three. With `Resource`, the result is the writer's details; with `WriterConfig` alone, nothing is written and the result is the results as it formats them |
 | `max_concurrency=`, `tolerated_failure_count=`, `tolerated_failure_percentage=` | the fields of the same names |
 | `label=` | `Label`, at most 40 characters without spaces or special characters, and not used by another map |
 | `execution_type=` | `"STANDARD"` (the default) or `"EXPRESS"` |

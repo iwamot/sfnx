@@ -168,8 +168,9 @@ def distributed_map(
     retry: Sequence[Mapping[str, object]] | None = None,
 ) -> list | dict:
     """A Map state in Distributed mode: each item, or each batch, runs as a
-    child execution of function with args. With result=, the result is the
-    details of where the results were written. At run time function is called
+    child execution of function with args. With a Resource in result=, the
+    result is the details of where the results were written; with WriterConfig
+    alone, it is the results as that formats them. At run time function is called
     in turn with each item, each value of a dict, or with batch= each list of
     up to MaxItemsPerBatch items; MaxInputBytesPerBatch, source= and result=
     only work in Step Functions."""

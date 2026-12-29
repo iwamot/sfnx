@@ -925,6 +925,116 @@ def test_a_result_writer_gives_where_the_results_are():
         assert result == {"ResultWriterDetails": {"Bucket": bucket, "Key": key}}
 
 
+def test_flattened_results_have_the_items_of_each_list_in_its_place():
+    orders = [{"order_id": str(number)} for number in range(4)]
+    listed: list[object] = [orders[:2], orders[2:]]
+    assert testing.formatted(listed, "COMPACT") == listed
+    assert testing.formatted(listed, "FLATTEN") == orders
+    for size in range(4):
+        for results in itertools.product(ITEMS, repeat=size):
+            given = copy.deepcopy(list(results))
+            assert testing.formatted(list(results), "COMPACT") == given
+            left = testing.formatted(list(results), "FLATTEN")
+            for result in results:
+                for item in result if isinstance(result, list) else [result]:
+                    assert left.pop(0) == item
+            assert left == []
+            assert list(results) == given
+
+
+# The sets of fields the documentation of ResultWriter lets it have.
+SAVED = {"Resource", "Arguments"}
+WRITER_FIELDS = [SAVED, {"WriterConfig"}, {*SAVED, "WriterConfig"}]
+
+
+def written_with(fields: tuple[str, ...], config: object = None) -> dict:
+    """A ResultWriter that has the fields."""
+    whole = {
+        "Resource": "arn:aws:states:::s3:putObject",
+        "Arguments": {"Bucket": "b", "Prefix": "p"},
+        "WriterConfig": config,
+    }
+    return {field: whole[field] for field in fields}
+
+
+def test_a_result_writer_has_the_fields_the_documentation_lets_it_have():
+    names = ["Resource", "Arguments", "WriterConfig"]
+    for size in range(4):
+        for fields in combinations(names, size):
+            state = {"ResultWriter": written_with(fields)}
+            if set(fields) in WRITER_FIELDS:
+                testing.check_resources("m", state)
+            else:
+                with pytest.raises(testing.InvalidDefinition, match="m.ResultWriter: "):
+                    testing.check_resources("m", state)
+    for size in range(3):
+        for keys in combinations(["Bucket", "Prefix"], size):
+            arguments = dict.fromkeys(keys, "{% $x %}")
+            writer = {**written_with(("Resource",)), "Arguments": arguments}
+            if size == 2:
+                testing.check_resources("m", {"ResultWriter": writer})
+            else:
+                with pytest.raises(testing.InvalidDefinition, match="in Arguments"):
+                    testing.check_resources("m", {"ResultWriter": writer})
+    # What an expression gives is not known before the run.
+    writer = {**written_with(("Resource",)), "Arguments": "{% $x %}"}
+    testing.check_resources("m", {"ResultWriter": writer})
+
+
+def test_an_item_reader_has_a_resource():
+    for arguments in [{}, {"Arguments": {}}, {"ReaderConfig": {"InputType": "JSON"}}]:
+        reader = {"Resource": "arn:aws:states:::s3:getObject", **arguments}
+        testing.check_resources("m", {"ItemReader": reader})
+        with pytest.raises(testing.InvalidDefinition, match="there is no Resource"):
+            testing.check_resources("m", {"ItemReader": arguments})
+    testing.check_resources("m", {})
+
+
+def test_a_result_is_formatted_only_where_what_it_becomes_is_documented():
+    transformations = ["NONE", "COMPACT", "FLATTEN", "{% $x %}", None]
+    types = ["JSON", "JSONL", "{% $x %}", None]
+    tolerances = [{}, {"ToleratedFailureCount": 1}, {"ToleratedFailurePercentage": 5}]
+    fields = [tuple(sorted(allowed)) for allowed in WRITER_FIELDS]
+    for how, kind, tolerance, held in itertools.product(
+        transformations, types, tolerances, fields
+    ):
+        named = {"Transformation": how, "OutputType": kind}
+        config = {key: value for key, value in named.items() if value is not None}
+        state = {"ResultWriter": written_with(held, config), **tolerance}
+        known = (how, kind) == ("COMPACT", "JSON") or (
+            (how, kind) == ("FLATTEN", "JSON") and not tolerance
+        )
+        # Where the results are written, the result says where, however they
+        # are formatted.
+        if known or "Resource" in held:
+            testing.check_interpreted("m", state)
+        else:
+            with pytest.raises(testing.Unsupported, match="m.ResultWriter: "):
+                testing.check_interpreted("m", state)
+
+
+def test_items_come_from_one_place():
+    reader = {"Resource": "arn:aws:states:::s3:listObjectsV2"}
+    for state in [{}, {"Items": [1]}, {"ItemReader": reader}]:
+        testing.check_interpreted("m", state)
+    with pytest.raises(testing.Unsupported, match="m: Items is not run with an Item"):
+        testing.check_interpreted("m", {"Items": [1], "ItemReader": reader})
+
+
+def test_a_map_gives_what_its_result_writer_says():
+    items = [[1, 2], 3, [], [[4]]]
+    for how, fields in itertools.product(["COMPACT", "FLATTEN"], WRITER_FIELDS):
+        config = {"Transformation": how, "OutputType": "JSON"}
+        writer = written_with(tuple(sorted(fields)), config)
+        state = {**labelled("L", "x"), "Items": items, "ResultWriter": writer}
+        output = testing.run(machine(ends(state)), None).output
+        if "Resource" in fields:
+            assert isinstance(output, dict)
+            assert output["ResultWriterDetails"]["Bucket"] == "b"
+        else:
+            assert output == (items if how == "COMPACT" else [1, 2, 3, [4]])
+
+
 def test_a_condition_is_a_boolean_or_a_failure():
     for value in [*SCALARS, *NESTED]:
         for written in [value, "{% $v %}"]:
@@ -1633,6 +1743,23 @@ UNSUPPORTED: list[tuple[dict, str]] = [
         ),
         "s.ItemBatcher: Extra is not run",
     ),
+    *[
+        (
+            machine(
+                {
+                    "Type": "Map",
+                    field: "{% $states.input %}",
+                    "ItemProcessor": {
+                        "StartAt": "t",
+                        "States": {"t": {"Type": "Succeed"}},
+                    },
+                    "End": True,
+                }
+            ),
+            f"s: {field} is run by sfnx.testing only written as an object",
+        )
+        for field in ["ItemReader", "ItemBatcher", "ResultWriter"]
+    ],
 ]
 
 
