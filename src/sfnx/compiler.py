@@ -10,10 +10,18 @@ import operator
 import re
 import symtable
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, Protocol, TypeGuard
+from typing import Literal, NamedTuple, Protocol, TypeGuard
 
 from sfnx.diagnostics import CompileError
 from sfnx.errors import EVERYTHING, caught, raised, retriers
@@ -873,7 +881,7 @@ class Scope:
         """A statement, whose comment goes to the first state it adds; a
         compound statement that adds none first leaves it to its body."""
         own = self.module.comments.get(node.lineno)
-        self.remark = "\n".join(r for r in (self.remark, own) if r) or None
+        self.remark = joined_remarks([self.remark, own])
         name = self.module.state_names.get(node.lineno)
         if name is not None:
             # A function called directly compiles the same statement again;
@@ -885,22 +893,13 @@ class Scope:
                     "statements on lines of their own",
                     node,
                 )
-            if isinstance(node, UNNAMED_STATEMENTS) or (
-                isinstance(node, ast.Expr)
-                and not self.makes_state(node.value)
-                and not self.called(node.value, "wait")
-                and appending(node) is None
-            ):
+            if not can_be_named(node, self.module.names):
                 raise CompileError(
                     "this statement makes no state of its own to name; name a "
                     "statement in it that does",
                     node,
                 )
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
+        if is_text(node):
             # A docstring or a string used as a comment adds no state, so the
             # comment waits for the statement after it, such as the first of
             # the body of a function called directly.
@@ -920,7 +919,7 @@ class Scope:
             self.current = enclosing
 
     def compile_statement(self, node: ast.stmt) -> None:
-        called = self.direct_call(node)
+        called = called_directly(node, self.function_names())
         if called is not None:
             self.expand(node, called)
         elif isinstance(node, ast.Return) and self.expansions:
@@ -1009,41 +1008,25 @@ class Scope:
         )
 
     def as_conditional(self, node: ast.If) -> tuple[ast.Name, ast.expr] | None:
-        """An if whose every branch assigns one variable and does nothing
-        else, as that assignment of a conditional expression, which a
-        hand-writer writes in the Assign of the state before instead of a
-        Choice: `v = a if test else v`, or the else branch's value. Where there
-        is no else, the variable must hold a value on every path already, and
-        no value may call what makes a state. A flag keeps its Choice where a
-        branch gives it a value written in the source and the function tests
-        it elsewhere: that value is known on the path, which the other test
-        is decided by. The comments of the branches go with it."""
-        found = conditional_assignment(node)
-        if found is None:
-            return None
-        target, value, complete = found
-        if not complete and (
-            target.id not in self.bindings or target.id in self.partial
-        ):
-            return None
-        own = {id(n) for n in ast.walk(node.test)}
-        tested = [c for c in self.flags.get(target.id, []) if id(c) not in own]
-        if tested and any(isinstance(b, ast.Constant) for b in branches(value)):
-            return None
-        for made in ast.walk(value):
-            if not isinstance(made, ast.Call):
-                continue
-            if self.makes_state(made) or self.called(made, "wait"):
-                return None
-            if isinstance(made.func, ast.Name) and (
-                self.translator.is_function(made.func.id)
-                or made.func.id in self.partial
-            ):
-                return None
-        lines = range(node.lineno + 1, (node.end_lineno or node.lineno) + 1)
-        remarks = [self.module.comments.get(line) for line in lines]
-        self.remark = "\n".join(r for r in (self.remark, *remarks) if r) or None
-        return target, value
+        """An if as the assignment as_assignment gives, with the comments of
+        its branches."""
+        found = as_assignment(
+            node,
+            self.bindings.keys() - self.partial,
+            self.flags,
+            self.module.names,
+            self.function_names(),
+        )
+        if found is not None:
+            lines = range(node.lineno + 1, (node.end_lineno or node.lineno) + 1)
+            remarks = [self.module.comments.get(line) for line in lines]
+            self.remark = joined_remarks([self.remark, *remarks])
+        return found
+
+    def function_names(self) -> set[str]:
+        """The names of the functions defined here or in the module, on every
+        path or on some."""
+        return self.functions.keys() | self.module.functions.keys() | self.partial
 
     def makes_state(self, node: ast.AST) -> bool:
         return isinstance(node, ast.Call) and makes_state(
@@ -1055,29 +1038,6 @@ class Scope:
             isinstance(node, ast.Call)
             and qualified(node.func, self.module.names) == f"sfnx.{name}"
         )
-
-    def direct_call(self, node: ast.stmt) -> ast.Call | None:
-        """The call of a function of the module or the machine that a
-        statement makes on its own, assigns or returns, read through
-        subscripts: f(...), x = f(...)["k"], return f(...)."""
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            value: ast.expr | None = node.value
-        elif isinstance(node, (ast.AnnAssign, ast.Return, ast.Expr)):
-            value = node.value
-        else:
-            return None
-        while isinstance(value, ast.Subscript):
-            value = value.value
-        if (
-            isinstance(value, ast.Call)
-            and isinstance(value.func, ast.Name)
-            and (
-                self.translator.is_function(value.func.id)
-                or value.func.id in self.partial
-            )
-        ):
-            return value
-        return None
 
     def expand(self, node: ast.stmt, call: ast.Call) -> None:
         """A function called directly: its body compiled here, where each
@@ -1145,36 +1105,16 @@ class Scope:
         return value, self.written_arguments(function, call)
 
     def callee(self, call: ast.Call, bindings: Mapping[str, Expr]) -> ast.FunctionDef:
-        """The function a direct call runs, if its body can be compiled in
-        place of the call, where the variables of bindings are bound."""
-        assert isinstance(call.func, ast.Name)
-        name = call.func.id
-        if name in self.partial and name not in self.functions:
-            raise CompileError(
-                f"{name} is not defined the same way on every path to here; "
-                "define the function once, before the if, loop or try",
-                call,
-            )
-        function = self.functions.get(name) or self.module.functions[name]
-        if any(frame.name == name for frame in self.expansions):
-            raise CompileError(
-                f"{name}() calls itself, and its body would be written here "
-                "without end; write the repetition as a loop",
-                call,
-            )
-        check_plain(function, call)
-        if name not in self.functions:
-            # A function of the module reads the module's names, not this
-            # scope's variables.
-            clashing = module_reads(function) & (bindings.keys() | self.assigned)
-            if clashing:
-                read = min(clashing)
-                raise CompileError(
-                    f"{name}() reads {read} of the module, and {read} is a "
-                    "variable here too; rename the variable",
-                    call,
-                )
-        return function
+        """The function a direct call runs, where the variables of bindings
+        are bound, as called_function finds it."""
+        return called_function(
+            call,
+            self.functions,
+            self.module.functions,
+            self.partial,
+            [frame.name for frame in self.expansions],
+            bindings.keys() | self.assigned,
+        )
 
     def written_arguments(
         self, function: ast.FunctionDef, call: ast.Call
@@ -1320,21 +1260,7 @@ class Scope:
         written as a string: d["a"]["b"] = v is d = {**d, "a": {**d["a"], "b":
         v}}. Only a variable of the function itself is assigned so, as
         changed() says."""
-        whole: ast.expr = value
-        held: ast.expr = target
-        while (
-            isinstance(held, ast.Subscript)
-            and isinstance(held.slice, ast.Constant)
-            and isinstance(held.slice.value, str)
-        ):
-            whole = ast.Dict([None, held.slice], [held.value, whole])
-            held = held.value
-        if whole is value or not isinstance(held, ast.Name):
-            raise CompileError(
-                "a list or dict is not changed in place; assign the new value "
-                "to a name",
-                target,
-            )
+        held, whole = changed_copy(target, value)
         if held.id in self.parameters:
             raise CompileError(
                 f"{held.id} is the execution input; write the changed copy to "
@@ -1560,23 +1486,14 @@ class Scope:
         tuple of values, `a, b = b, a` swaps, as Assign reads the old values.
         A value that would give other items when it is evaluated again is kept
         by the state before them, as every name reads it again."""
-        if not target.elts:
-            raise CompileError("unpack into at least one name: a, b = ...", target)
-        names = []
-        for element in target.elts:
-            if not isinstance(element, ast.Name):
-                raise CompileError("unpack into variable names: a, b = ...", element)
+        elements = names_unpacked(target)
+        for element in elements:
             self.claim(element.id, element)
-            names.append(element.id)
-        if len(set(names)) != len(names):
-            raise CompileError("unpack into different names", target)
+        names = [element.id for element in elements]
+        written = values_unpacked(value_node, len(names))
         call = None
-        if isinstance(value_node, (ast.Tuple, ast.List)):
-            if len(value_node.elts) != len(names):
-                raise CompileError(
-                    f"{len(names)} names take {len(names)} values", value_node
-                )
-            values = [self.translator.expr(e) for e in value_node.elts]
+        if written is not None:
+            values = [self.translator.expr(e) for e in written]
         else:
             whole, call = self.translator.statement_value(value_node)
             if call is None and whole.volatile:
@@ -1605,8 +1522,8 @@ class Scope:
             )
         else:
             shared = None
-            if isinstance(value_node, (ast.Tuple, ast.List)):
-                shared = self.read_pending(names, value_node.elts, values)
+            if written is not None:
+                shared = self.read_pending(names, written, values)
             if shared is not None:
                 values = shared
             else:
@@ -1996,40 +1913,11 @@ class Scope:
         return self.distributed_map_state(translator, node)
 
     def resolve(self, node: ast.expr, call: str) -> tuple[ast.FunctionDef, bool]:
-        """A function passed to parallel() or a map, and whether it is defined
-        in the body, where it reads the variables around it."""
-        if not isinstance(node, ast.Name):
-            raise CompileError(f"pass the function by name: {call}(charge, ...)", node)
-        if node.id in self.partial and node.id not in self.functions:
-            raise CompileError(
-                f"{node.id} is not defined the same way on every path to here; "
-                "define the function once, before the if, loop or try",
-                node,
-            )
-        local = node.id in self.functions
-        function = self.functions.get(node.id) or self.module.functions.get(node.id)
-        if function is None:
-            raise CompileError(
-                f"{node.id} is not a function defined here; define it with "
-                f"def {node.id}(...):",
-                node,
-            )
-        if function.decorator_list:
-            raise CompileError(
-                f"a function for {call} takes no decorators; remove them", function
-            )
-        arguments = function.args
-        if (
-            arguments.posonlyargs
-            or arguments.vararg
-            or arguments.kwonlyargs
-            or arguments.kwarg
-            or arguments.defaults
-        ):
-            raise CompileError(
-                f"a function for {call} takes plain parameters only", function
-            )
-        return function, local
+        """A function passed to parallel() or a map, as passed_function finds
+        it."""
+        return passed_function(
+            node, call, self.functions, self.module.functions, self.partial
+        )
 
     def own_names(
         self, function: ast.FunctionDef, kept: frozenset[str] = frozenset()
@@ -3022,57 +2910,24 @@ class Scope:
         for k, v in d.items(): one counter, and each variable an expression of
         it, as the variable of a list loop is. The i of enumerate is the counter
         itself, so the body cannot assign it."""
-        assert isinstance(node.iter, ast.Call)
-        form = unpacked(node.iter)
-        assert form is not None
-        example = UNPACKED[form]
-        names = node.target.elts if isinstance(node.target, ast.Tuple) else []
-        if len(names) != 2 or not all(isinstance(n, ast.Name) for n in names):
-            raise CompileError(f"{form}() gives two variables: {example}", node.target)
-        first, second = names
-        assert isinstance(first, ast.Name) and isinstance(second, ast.Name)
-        if first.id == second.id:
-            raise CompileError(
-                f"the two loop variables need different names: {example}", second
-            )
         assigned = assigned_names(node.body)
+        form, first, second, sources = pair_loop(node, assigned)
         counted = form == "enumerate"
         if counted:
-            if len(node.iter.args) != 1 or node.iter.keywords:
-                raise CompileError(
-                    f"enumerate() counts from 0; add the start to {first.id} in "
-                    f"the body: {example}",
-                    node.iter,
-                )
             self.claim(first.id, first)
-            if first.id in assigned:
-                raise CompileError(
-                    f"{first.id} is the index of enumerate and cannot be assigned; "
-                    f"copy it: j = {first.id}",
-                    first,
-                )
         else:
             self.loop_variable(first)
         self.loop_variable(second)
-        if form == "zip" and (len(node.iter.args) != 2 or node.iter.keywords):
-            raise CompileError(
-                f"zip() takes two lists in a loop: {example}; for more, count "
-                "with range: for i in range(len(xs))",
-                node.iter,
-            )
-        if form == "items" and (node.iter.args or node.iter.keywords):
-            raise CompileError(f"items() is written {example}", node.iter)
         if form == "items":
-            assert isinstance(node.iter.func, ast.Attribute)
             mapping = self.translator.operand(
-                node.iter.func.value, OBJECT, f"items() is a dict method: {example}"
+                sources[0], OBJECT, f"items() is a dict method: {UNPACKED[form]}"
             )
             self.settle(
                 lambda: self.items_loop(node, first.id, second.id, mapping, assigned),
                 node.body,
             )
             return
-        lists = [self.iterated(argument) for argument in node.iter.args]
+        lists = [self.iterated(source) for source in sources]
 
         def attempt() -> tuple[Loop, dict[str, Type | None]]:
             if counted:
@@ -3615,6 +3470,279 @@ def makes_state(target: str | None) -> bool:
         # the translation of the call tells apart from a misspelled one.
         return not (len(segments) == 6 and segments[4] == "errors")
     return target in {f"sfnx.{name}" for name in STATE_CALLS}
+
+
+def joined_remarks(remarks: Iterable[str | None]) -> str | None:
+    """The comments of a state, one a line, without those there are none of."""
+    return "\n".join(remark for remark in remarks if remark) or None
+
+
+def is_text(node: ast.stmt) -> bool:
+    """Whether a statement is a docstring or a string used as a comment."""
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    )
+
+
+def calls_state(node: ast.AST, names: dict[str, str]) -> bool:
+    """Whether a node is a call that makes a state, wait() included, where
+    names are what the module imports."""
+    if not isinstance(node, ast.Call):
+        return False
+    target = qualified(node.func, names)
+    return makes_state(target) or target == "sfnx.wait"
+
+
+def can_be_named(node: ast.stmt, names: dict[str, str]) -> bool:
+    """Whether a statement may make a state of its own, which a `# state:`
+    comment names."""
+    if isinstance(node, ast.Expr):
+        return calls_state(node.value, names) or appending(node) is not None
+    return not isinstance(node, UNNAMED_STATEMENTS)
+
+
+def called_directly(node: ast.stmt, functions: Collection[str]) -> ast.Call | None:
+    """The call of one of functions that a statement makes on its own,
+    assigns or returns, read through subscripts: f(...), x = f(...)["k"],
+    return f(...)."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        value: ast.expr | None = node.value
+    elif isinstance(node, (ast.AnnAssign, ast.Return, ast.Expr)):
+        value = node.value
+    else:
+        return None
+    while isinstance(value, ast.Subscript):
+        value = value.value
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in functions
+    ):
+        return value
+    return None
+
+
+def called_function(
+    call: ast.Call,
+    here: Mapping[str, ast.FunctionDef],
+    module: Mapping[str, ast.FunctionDef],
+    partial: Collection[str],
+    running: Collection[str],
+    variables: AbstractSet[str],
+) -> ast.FunctionDef:
+    """The function a direct call runs, defined here or in the module, if its
+    body can be compiled in place of the call: not one defined on some paths
+    only, in partial, nor one of those running, nor one of the module that
+    reads there what variables holds here."""
+    assert isinstance(call.func, ast.Name)
+    name = call.func.id
+    if name in partial and name not in here:
+        raise CompileError(
+            f"{name} is not defined the same way on every path to here; "
+            "define the function once, before the if, loop or try",
+            call,
+        )
+    function = here.get(name) or module[name]
+    if name in running:
+        raise CompileError(
+            f"{name}() calls itself, and its body would be written here "
+            "without end; write the repetition as a loop",
+            call,
+        )
+    check_plain(function, call)
+    if name not in here:
+        # A function of the module reads the module's names, not the
+        # variables here.
+        clashing = module_reads(function) & variables
+        if clashing:
+            read = min(clashing)
+            raise CompileError(
+                f"{name}() reads {read} of the module, and {read} is a "
+                "variable here too; rename the variable",
+                call,
+            )
+    return function
+
+
+def passed_function(
+    node: ast.expr,
+    call: str,
+    here: Mapping[str, ast.FunctionDef],
+    module: Mapping[str, ast.FunctionDef],
+    partial: Collection[str],
+) -> tuple[ast.FunctionDef, bool]:
+    """A function passed to call, which is parallel() or a map, and whether it
+    is defined in the body, where it reads the variables around it. partial
+    holds the names defined on some paths only."""
+    if not isinstance(node, ast.Name):
+        raise CompileError(f"pass the function by name: {call}(charge, ...)", node)
+    local = node.id in here
+    if node.id in partial and not local:
+        raise CompileError(
+            f"{node.id} is not defined the same way on every path to here; "
+            "define the function once, before the if, loop or try",
+            node,
+        )
+    function = here.get(node.id) or module.get(node.id)
+    if function is None:
+        raise CompileError(
+            f"{node.id} is not a function defined here; define it with "
+            f"def {node.id}(...):",
+            node,
+        )
+    if function.decorator_list:
+        raise CompileError(
+            f"a function for {call} takes no decorators; remove them", function
+        )
+    arguments = function.args
+    if (
+        arguments.posonlyargs
+        or arguments.vararg
+        or arguments.kwonlyargs
+        or arguments.kwarg
+        or arguments.defaults
+    ):
+        raise CompileError(
+            f"a function for {call} takes plain parameters only", function
+        )
+    return function, local
+
+
+def changed_copy(target: ast.Subscript, value: ast.expr) -> tuple[ast.Name, ast.expr]:
+    """The variable that d["a"]["b"] = v changes, and the value it takes
+    instead, through every key written as a string."""
+    whole = value
+    held: ast.expr = target
+    while (
+        isinstance(held, ast.Subscript)
+        and isinstance(held.slice, ast.Constant)
+        and isinstance(held.slice.value, str)
+    ):
+        whole = ast.Dict([None, held.slice], [held.value, whole])
+        held = held.value
+    if whole is value or not isinstance(held, ast.Name):
+        raise CompileError(
+            "a list or dict is not changed in place; assign the new value to a name",
+            target,
+        )
+    return held, whole
+
+
+def names_unpacked(target: ast.Tuple) -> list[ast.Name]:
+    """The names a, b = ... gives a value each."""
+    if not target.elts:
+        raise CompileError("unpack into at least one name: a, b = ...", target)
+    names = []
+    for element in target.elts:
+        if not isinstance(element, ast.Name):
+            raise CompileError("unpack into variable names: a, b = ...", element)
+        names.append(element)
+    if len({name.id for name in names}) != len(names):
+        raise CompileError("unpack into different names", target)
+    return names
+
+
+def values_unpacked(value: ast.expr, count: int) -> list[ast.expr] | None:
+    """The values written for count names to unpack, or None where one value
+    gives them all."""
+    if not isinstance(value, (ast.Tuple, ast.List)):
+        return None
+    if len(value.elts) != count:
+        raise CompileError(f"{count} names take {count} values", value)
+    return value.elts
+
+
+class PairLoop(NamedTuple):
+    """A loop of two variables: over enumerate(sources[0]), over zip() of two
+    sources, or over sources[0].items()."""
+
+    form: str
+    first: ast.Name
+    second: ast.Name
+    sources: list[ast.expr]
+
+
+def pair_loop(node: ast.For, assigned: Collection[str]) -> PairLoop:
+    """A for over enumerate(), zip() or d.items() as it is written, where
+    assigned are the names its body assigns."""
+    form = unpacked(node.iter)
+    assert isinstance(node.iter, ast.Call) and form is not None
+    example = UNPACKED[form]
+    names = node.target.elts if isinstance(node.target, ast.Tuple) else []
+    if len(names) != 2 or not all(isinstance(n, ast.Name) for n in names):
+        raise CompileError(f"{form}() gives two variables: {example}", node.target)
+    first, second = names
+    assert isinstance(first, ast.Name) and isinstance(second, ast.Name)
+    if first.id == second.id:
+        raise CompileError(
+            f"the two loop variables need different names: {example}", second
+        )
+    arguments = node.iter.args
+    keywords = node.iter.keywords
+    if form == "items":
+        if arguments or keywords:
+            raise CompileError(f"items() is written {example}", node.iter)
+        assert isinstance(node.iter.func, ast.Attribute)
+        return PairLoop(form, first, second, [node.iter.func.value])
+    if form == "zip":
+        if len(arguments) != 2 or keywords:
+            raise CompileError(
+                f"zip() takes two lists in a loop: {example}; for more, count "
+                "with range: for i in range(len(xs))",
+                node.iter,
+            )
+        return PairLoop(form, first, second, arguments)
+    if len(arguments) != 1 or keywords:
+        raise CompileError(
+            f"enumerate() counts from 0; add the start to {first.id} in "
+            f"the body: {example}",
+            node.iter,
+        )
+    if first.id in assigned:
+        raise CompileError(
+            f"{first.id} is the index of enumerate and cannot be assigned; "
+            f"copy it: j = {first.id}",
+            first,
+        )
+    return PairLoop(form, first, second, arguments)
+
+
+def as_assignment(
+    node: ast.If,
+    held: Collection[str],
+    tests: Mapping[str, list[ast.Compare]],
+    names: dict[str, str],
+    functions: Collection[str],
+) -> tuple[ast.Name, ast.expr] | None:
+    """An if whose every branch assigns one variable and does nothing else, as
+    that assignment of a conditional expression, which a hand-writer writes in
+    the Assign of the state before instead of a Choice: `v = a if test else
+    v`, or the else branch's value. Where there is no else, the variable must
+    be one of held, which hold a value on every path already, and no value may
+    call what makes a state or one of functions. A flag keeps its Choice where
+    a branch gives it a value written in the source and the function tests it
+    elsewhere, as tests has it by variable: that value is known on the path,
+    which the other test is decided by."""
+    found = conditional_assignment(node)
+    if found is None:
+        return None
+    target, value, complete = found
+    if not complete and target.id not in held:
+        return None
+    own = {id(n) for n in ast.walk(node.test)}
+    tested = any(id(test) not in own for test in tests.get(target.id, []))
+    if tested and any(isinstance(b, ast.Constant) for b in branches(value)):
+        return None
+    for made in ast.walk(value):
+        if calls_state(made, names) or (
+            isinstance(made, ast.Call)
+            and isinstance(made.func, ast.Name)
+            and made.func.id in functions
+        ):
+            return None
+    return target, value
 
 
 def conditional_assignment(node: ast.If) -> tuple[ast.Name, ast.expr, bool] | None:

@@ -4,6 +4,7 @@ place runs in Python as the source does."""
 
 import ast
 import copy
+import functools
 import itertools
 import json
 import logging
@@ -19,6 +20,7 @@ from sfnx.compiler import (
     MAX_WAIT,
     STATE_CALLS,
     UNKNOWN,
+    UNPACKED,
     Draft,
     Handler,
     Reaching,
@@ -27,6 +29,7 @@ from sfnx.compiler import (
     alone,
     annotate,
     appending,
+    as_assignment,
     as_expr,
     assigned_before_failures,
     assigned_names,
@@ -35,8 +38,13 @@ from sfnx.compiler import (
     bound_in,
     bound_once,
     branches,
+    called_directly,
+    called_function,
+    calls_state,
+    can_be_named,
     caught_around,
     caught_reads,
+    changed_copy,
     changes_of,
     changing_call,
     check_count,
@@ -64,8 +72,10 @@ from sfnx.compiler import (
     in_place_of,
     is_machine,
     is_range,
+    is_text,
     item_type_of,
     joined,
+    joined_remarks,
     kept,
     label,
     literal_dict,
@@ -80,11 +90,14 @@ from sfnx.compiler import (
     miscaught,
     misread,
     module_reads,
+    names_unpacked,
     narrow,
     new_value,
     note_reads,
     number,
     only_return,
+    pair_loop,
+    passed_function,
     placed,
     reaching,
     reaching_of,
@@ -110,6 +123,7 @@ from sfnx.compiler import (
     stored,
     traced,
     unsupported,
+    values_unpacked,
     waiting,
     way_assign,
     written_items,
@@ -2046,3 +2060,334 @@ def test_a_marked_read_placed_reads_the_input():
             found = placed(given, mark)
             assert marked(found, mark) is False
             assert testing.value(emitted(found), {"x": 3}, states) == expected
+
+
+def test_the_comments_of_a_state_are_those_there_are_in_order():
+    for remarks in itertools.product([None, "", "one", "two\nlines"], repeat=3):
+        found = joined_remarks(remarks)
+        assert (found or "").splitlines() == [
+            line for remark in remarks for line in (remark or "").splitlines()
+        ]
+        assert found != ""
+
+
+STATE_NAMES = {"task": "sfnx.task", "wait": "sfnx.wait", "s": "sfnx", "json": "json"}
+# Values, and whether evaluating each itself makes a state.
+CALLS = {
+    "task('r')": True,
+    "s.parallel(f)": True,
+    "wait(3)": True,
+    "s.wait(3)": True,
+    "json.loads(x)": False,
+    "f(task)": False,
+    "[task('r')]": False,
+    "task": False,
+    "'task()'": False,
+}
+
+
+def test_a_call_makes_a_state_by_what_its_name_was_imported_as():
+    for code, makes in CALLS.items():
+        assert calls_state(parsed(code), STATE_NAMES) is makes
+        # Without the imports, the names are the program's own.
+        assert calls_state(parsed(code), {}) is False
+
+
+def test_a_comment_may_name_any_statement_but_those_that_leave_nothing_to_name():
+    for code, makes in CALLS.items():
+        assert can_be_named(body(code)[0], STATE_NAMES) is makes
+        # A value that is kept has an assignment or an end to name.
+        for held in ("x = {}", "return {}", "if {}: pass", "while {}: pass"):
+            assert can_be_named(body(held.format(code))[0], STATE_NAMES)
+    assert can_be_named(body("xs.append(1)")[0], STATE_NAMES)
+    for code in ("pass", "import os", "global x", "def g(): return 1", "xs.pop()"):
+        assert not can_be_named(body(code)[0], STATE_NAMES)
+    # What a try makes is made by the statements in it.
+    assert not can_be_named(body("try: x = 1\nexcept E: pass")[0], STATE_NAMES)
+
+
+def test_only_a_string_on_a_line_of_its_own_is_text():
+    for text in ("'a'", '"""a\nb"""', "''"):
+        assert is_text(body(text)[0])
+        for other in (f"x = {text}", f"({text},)", f"{text}.upper()", f"return {text}"):
+            assert not is_text(body(other)[0])
+    for other in ("1", "None", "b'a'", "f'a'", "x"):
+        assert not is_text(body(other)[0])
+
+
+def test_a_function_is_called_directly_where_its_value_is_the_statements():
+    for name, taken in itertools.product("fg", ["", "[0]", "['k'][0]"]):
+        call = f"{name}(1)"
+        for shape in ("{}", "x = {}", "x: int = {}", "return {}", "d['k'] = {}"):
+            found = called_directly(body(shape.format(call + taken))[0], {"f", "h"})
+            if name == "g":
+                assert found is None
+            else:
+                assert found is not None
+                assert ast.unparse(found) == call
+        for shape in ("x = y = {}", "x += {}", "x = [{}]", "x = -{}", "if {}: pass"):
+            assert called_directly(body(shape.format(call + taken))[0], {"f"}) is None
+    for code in ("f", "f[0]", "a.f(1)", "x: int", "return", "x = f", "f(1)(2)"):
+        assert called_directly(body(code)[0], {"f"}) is None
+
+
+def test_a_direct_call_runs_the_function_defined_nearest():
+    mine, theirs = function("def f(x): return 1"), function("def f(x): return 2")
+    for here, partial, running in itertools.product(
+        [{}, {"f": mine}], [set(), {"f"}, {"g"}], [[], ["f"], ["g", "f"], ["g"]]
+    ):
+        find = functools.partial(
+            called_function,
+            called("f(1)"),
+            here,
+            {"f": theirs},
+            partial,
+            running,
+            {"x"},
+        )
+        # One defined on some paths only is found once it is defined here.
+        if "f" in partial and not here:
+            rejects(find, "every path")
+        elif "f" in running:
+            rejects(find, "calls itself")
+        else:
+            assert find() is (mine if here else theirs)
+
+
+def test_a_function_of_the_module_reads_no_name_that_is_a_variable_here():
+    for read, variables in itertools.product(["rate", "x", "1"], [set(), {"rate"}]):
+        read_by = function(f"def f(x): return x + {read}")
+        given = [called("f(1)"), {}, {"f": read_by}, set(), [], variables]
+        find = functools.partial(called_function, *given)
+        if read in variables:
+            rejects(find, "reads rate of the module")
+        else:
+            assert find() is read_by
+        # One defined here reads the variables here, as it means to.
+        given[1:3] = [{"f": read_by}, {}]
+        assert called_function(*given) is read_by
+
+
+def test_a_function_is_passed_by_name_and_says_where_it_is_from():
+    mine, theirs = function("def f(x): return 1"), function("def f(x): return 2")
+    for here, around, partial in itertools.product(
+        [{}, {"f": mine}], [{}, {"f": theirs}], [set(), {"f"}, {"g"}]
+    ):
+        find = functools.partial(
+            passed_function, parsed("f"), "parallel", here, around, partial
+        )
+        if here:
+            assert find() == (mine, True)
+        elif "f" in partial:
+            rejects(find, "every path")
+        elif around:
+            assert find() == (theirs, False)
+        else:
+            rejects(find, "not a function defined here")
+        for other in ("f(1)", "lambda x: x", "m.f", "'f'"):
+            node = parsed(other)
+            rejects(
+                functools.partial(
+                    passed_function, node, "parallel", here, around, partial
+                ),
+                "parallel(charge, ...)",
+            )
+
+
+def test_a_passed_function_has_plain_parameters_and_no_decorator():
+    ways = {
+        "def f(): pass": None,
+        "def f(x, y: int): pass": None,
+        "def f(x, /): pass": "plain parameters",
+        "def f(*xs): pass": "plain parameters",
+        "def f(*, x): pass": "plain parameters",
+        "def f(**xs): pass": "plain parameters",
+        "def f(x=1): pass": "plain parameters",
+        "@cache\ndef f(x): pass": "no decorators",
+    }
+    for (code, reason), local in itertools.product(ways.items(), [True, False]):
+        read = function(code)
+        here, around = ({"f": read}, {}) if local else ({}, {"f": read})
+        find = functools.partial(
+            passed_function, parsed("f"), "inline_map", here, around, set()
+        )
+        if reason is None:
+            assert find() == (read, local)
+        else:
+            rejects(find, reason)
+
+
+def test_a_key_is_changed_as_a_copy_holds_it_in_python():
+    held = {"a": {"b": {"c": 1}, "d": 2}, "b": {"a": {}, "b": {}}, "c": 3}
+    for depth in range(1, 4):
+        for keys in itertools.product("abc", repeat=depth):
+            code = "".join(f"[{key!r}]" for key in keys)
+            statement = body(f"d{code} = 7")[0]
+            assert isinstance(statement, ast.Assign)
+            [target] = statement.targets
+            assert isinstance(target, ast.Subscript)
+            name, whole = changed_copy(target, statement.value)
+            assert name.id == "d"
+            try:
+                expected = ran(f"d{code} = 7", d=held)
+            except (KeyError, TypeError):
+                continue
+            assert ran(f"d = {ast.unparse(whole)}", d=held) == expected
+
+
+def test_only_keys_written_as_strings_under_a_name_are_changed():
+    for code in ("d[0]", "d[k]", "d['a'][0]", "d[0]['a']", "f()['a']", "d.x['a']"):
+        target = parsed(code)
+        assert isinstance(target, ast.Subscript)
+        rejects(
+            functools.partial(changed_copy, target, parsed("1")),
+            "not changed in place",
+        )
+
+
+def test_names_are_unpacked_in_order_and_each_once():
+    for size in range(4):
+        for parts in itertools.product(["a", "b", "c", "d[0]", "*e"], repeat=size):
+            target = parsed(f"({''.join(part + ',' for part in parts)})")
+            assert isinstance(target, ast.Tuple)
+            find = functools.partial(names_unpacked, target)
+            if not parts:
+                rejects(find, "at least one name")
+            elif {"d[0]", "*e"} & {*parts}:
+                rejects(find, "variable names")
+            elif len({*parts}) < size:
+                rejects(find, "different names")
+            else:
+                assert [name.id for name in find()] == [*parts]
+
+
+def test_values_are_unpacked_one_a_name_or_from_one_value():
+    for size, count in itertools.product(range(4), range(1, 4)):
+        items = "".join(f"{at}," for at in range(size))
+        for code in (f"({items})", f"[{items}]"):
+            find = functools.partial(values_unpacked, parsed(code), count)
+            if size == count:
+                found = find()
+                assert found is not None
+                assert [ast.unparse(value) for value in found] == [
+                    str(at) for at in range(size)
+                ]
+            else:
+                rejects(find, f"{count} names take {count} values")
+        for one in ("xs", "f(1, 2)", "{1, 2}", "(1, 2)[0]"):
+            assert values_unpacked(parsed(one), count) is None
+
+
+def loop(target: str, over: str) -> ast.For:
+    node = body(f"for {target} in {over}: pass")[0]
+    assert isinstance(node, ast.For)
+    return node
+
+
+# What gives a loop two variables, as it is written with what it reads, and
+# the ways it is not written.
+PAIRS = {
+    "enumerate": (
+        {"enumerate(xs)": ["xs"], "enumerate(f(1))": ["f(1)"]},
+        ["enumerate()", "enumerate(xs, 1)", "enumerate(xs, start=1)"],
+    ),
+    "zip": (
+        {"zip(xs, ys)": ["xs", "ys"], "zip(xs, xs)": ["xs", "xs"]},
+        ["zip()", "zip(xs)", "zip(xs, ys, zs)", "zip(xs, ys, strict=True)"],
+    ),
+    "items": (
+        {"d.items()": ["d"], "d['k'].items()": ["d['k']"]},
+        ["d.items(1)", "d.items(x=1)"],
+    ),
+}
+
+
+def test_a_loop_of_two_variables_is_read_as_it_is_written():
+    assert PAIRS.keys() == UNPACKED.keys()
+    for form, (right, wrong) in PAIRS.items():
+        for target in ("a, b", "(b, a)", "_, a"):
+            first, second = target.strip("()").split(", ")
+            for over, sources in right.items():
+                for assigned in (set(), {second}, {"c"}):
+                    found = pair_loop(loop(target, over), assigned)
+                    assert found.form == form
+                    assert (found.first.id, found.second.id) == (first, second)
+                    assert [ast.unparse(source) for source in found.sources] == sources
+            for over in wrong:
+                # The advice shows how it is written.
+                find = functools.partial(pair_loop, loop(target, over), set())
+                rejects(find, UNPACKED[form])
+        for over in (*right, *wrong):
+            for target in ("a", "a, b, c", "a, b[0]", "a, (b, c)", "a, *b"):
+                find = functools.partial(pair_loop, loop(target, over), set())
+                rejects(find, f"{form}() gives two variables")
+            find = functools.partial(pair_loop, loop("a, a", over), set())
+            rejects(find, "different names")
+
+
+def test_only_the_index_of_enumerate_cannot_be_assigned_in_the_loop():
+    for form, (right, _) in PAIRS.items():
+        for over in right:
+            find = functools.partial(pair_loop, loop("a, b", over), {"a"})
+            if form == "enumerate":
+                rejects(find, "a is the index of enumerate")
+            else:
+                assert find().first.id == "a"
+
+
+def as_assigned(
+    code: str, held: set[str], tests: dict[str, list[ast.Compare]]
+) -> tuple[ast.Name, ast.expr] | None:
+    node = body(code)[0]
+    assert isinstance(node, ast.If)
+    before = ast.dump(node)
+    found = as_assignment(node, held, tests, STATE_NAMES, {"f", "g"})
+    assert ast.dump(node) == before
+    return found
+
+
+def test_an_if_becomes_an_assignment_where_its_name_has_a_value_on_every_path():
+    for test, given in itertools.product([True, False], [0, 5]):
+        for code, needs in {
+            "if a:\n    r = 1": True,
+            "if a:\n    r = 1\nelse:\n    r = 2": False,
+            "if a:\n    r = 1\nelif r:\n    r = 2": True,
+            "if a:\n    r = 1\nelif r:\n    r = 2\nelse:\n    r = 3": False,
+        }.items():
+            found = as_assigned(code, {"r"}, {})
+            assert found is not None
+            name, value = found
+            assert ran(f"{name.id} = {ast.unparse(value)}", a=test, r=given) == ran(
+                code, a=test, r=given
+            )
+            # Held or not, another variable makes no difference.
+            for held in (set(), {"a"}):
+                assert (as_assigned(code, held, {}) is None) is needs
+
+
+def test_an_if_that_calls_a_state_or_a_function_stays_one():
+    values = {**CALLS, "[task('r')]": True, "f(task)": True, "f(1)": True}
+    values |= {"[g(x)]": True, "h(1)": False, "x.f(1)": False, "f": False}
+    for value, calls in values.items():
+        for code in (
+            f"if a:\n    r = {value}\nelse:\n    r = x",
+            f"if a:\n    r = x\nelse:\n    r = {value}",
+            f"if {value}:\n    r = x\nelse:\n    r = y",
+        ):
+            assert (as_assigned(code, set(), {}) is None) is calls
+
+
+def test_a_flag_tested_elsewhere_stays_an_if_where_a_branch_writes_its_value():
+    [elsewhere] = flags(function("def m():\n    if r == 1: pass"))["r"]
+    for one, two in itertools.product(["1", "None", "x", "[1]"], repeat=2):
+        code = f"if r == 0:\n    r = {one}\nelse:\n    r = {two}"
+        written = bool({one, two} & {"1", "None"})
+        for tests in ({}, {"q": [elsewhere]}):
+            assert as_assigned(code, set(), tests) is not None
+        assert (as_assigned(code, set(), {"r": [elsewhere]}) is None) is written
+        # Its own test is not one elsewhere.
+        node = body(code)[0]
+        assert isinstance(node, ast.If)
+        assert isinstance(node.test, ast.Compare)
+        own = {"r": [node.test]}
+        assert as_assignment(node, set(), own, STATE_NAMES, set()) is not None
