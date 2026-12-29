@@ -127,6 +127,23 @@ def test_a_span_covers_the_statement_or_its_header_alone(filename, source):
             assert ast.dump(alone) == ast.dump(node)
 
 
+def test_a_header_ends_at_the_first_colon_outside_brackets_and_text():
+    heads = ["if", "while", "for x in", "def f(a={'k': 1}, *b: int) ->"]
+    tests = ["y", "y[1:2]", "{'日': 1}", "(\n  y[:]\n)", "'a:b'", "f'{y:>3}'"]
+    tests += ["(z := y)", "(lambda: y)()", "y \\\n  [::2]", "'''a:\n:b'''"]
+    for head, test, space, after in itertools.product(
+        heads, tests, ["", " "], [" pass", " y = {1: 2}  # not: this", "\n    pass"]
+    ):
+        header = f"{head} {test}{space}:"
+        ast.parse(header + after)
+        # Lines before it, of which one could end a header too.
+        for before in ["", "try: pass\nfinally: pass\n"]:
+            first = before.count("\n") + 1
+            source = before + header + after
+            line, column = Locations(source, "app.py").colon(first)
+            assert text(source, f"{first}:1-{line}:{column}") == header
+
+
 @pytest.mark.parametrize("filename", ["app.py", 'a "b".py', "a\nb.py", "dir/日本語.py"])
 def test_a_location_line_names_the_file_and_each_origin_once(filename):
     locations = Locations(HEADERS, filename)

@@ -68,6 +68,7 @@ from sfnx.compiler import (
     joined,
     kept,
     label,
+    literal_dict,
     local_names,
     machine_options,
     machines,
@@ -115,10 +116,11 @@ from sfnx.compiler import (
 )
 from sfnx.diagnostics import CompileError
 from sfnx.errors import EVERYTHING
-from sfnx.expressions import Expr, expression, literal
+from sfnx.expressions import Expr, expression, literal, template_of
 from sfnx.jsontypes import ARRAY, BOOLEAN, NULL, NUMBER, OBJECT, STRING, of, union
 from sfnx.legality import BLANKET, PROOF, Reject, expressions_in
 from sfnx.module import module
+from sfnx.translate import Translator
 from tests.machines import INPUT, drafted, machine
 
 
@@ -333,6 +335,50 @@ def test_a_distributed_map_is_given_its_items_in_one_of_two_places():
         else:
             items = written_items(called(code), sourced)
             assert (items and ast.unparse(items)) == (None if sourced else "xs")
+
+
+def test_a_dict_of_an_option_is_passed_on_with_the_keys_it_takes_and_needs():
+    keys = ["A", "B", "C"]
+    values = {"1": 1, "'x'": "x", "n": "{% $n %}", "[n, 2]": ["{% $n %}", 2]}
+
+    def compose(
+        translator: Translator, call: ast.Call, kind: str
+    ) -> tuple[dict[str, object], None]:
+        raise AssertionError(kind)
+
+    bindings = {"n": expression("$n", frozenset({"n"}))}
+    translator = Translator(bindings, {}, {}, {}, set(), compose, {})
+    assert literal_dict(translator, None, "source", {"A"}, {"A"}) == {}
+    limits = [None, set(), {"A"}, {"A", "B"}]
+    for size in range(4):
+        for names, (code, value) in itertools.product(
+            itertools.permutations(keys, size), values.items()
+        ):
+            node = parsed("{" + ", ".join(f"'{name}': {code}" for name in names) + "}")
+            for allowed, required in itertools.product(limits, limits):
+
+                def made(node=node, allowed=allowed, required=required):
+                    return literal_dict(translator, node, "source", allowed, required)
+
+                if allowed is not None and not allowed >= set(names):
+                    rejects(made, f"source takes {', '.join(sorted(allowed))}")
+                elif not set(names) >= (required or set()):
+                    missing = sorted((required or set()) - set(names))
+                    rejects(made, f"source needs {', '.join(missing)}")
+                else:
+                    found = {key: template_of(leaf) for key, leaf in made().items()}
+                    assert list(found) == list(names)
+                    assert found == dict.fromkeys(names, value)
+    for code in ["n", "[1]", "dict(A=1)", "None"]:
+        rejects(
+            lambda c=code: literal_dict(translator, parsed(c), "source", None, None),
+            "source is a dict written here: source={...}",
+        )
+    for code in ["{1: 2}", "{n: 1}", "{**n}", "{'A': 1, f'B': 2}"]:
+        rejects(
+            lambda c=code: literal_dict(translator, parsed(c), "source", None, None),
+            "the keys of source are strings",
+        )
 
 
 def test_items_are_refused_only_where_no_value_of_their_type_is_run_over():
