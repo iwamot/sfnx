@@ -1,4 +1,4 @@
-"""The methods of the compiler's Scope that only read what they are given."""
+"""What the compiler's Scope decides from what it is given."""
 
 import ast
 import copy
@@ -6,11 +6,21 @@ import itertools
 
 import pytest
 
-from sfnx.compiler import Flow, Pending, Scope
+from sfnx.compiler import (
+    MAX_WIDENING,
+    Flow,
+    Pending,
+    Scope,
+    after_branches,
+    gives_way,
+    got_further,
+    shorter,
+    widening,
+)
 from sfnx.diagnostics import CompileError
 from sfnx.expressions import Expr, expression, literal
 from sfnx.graph import Graph
-from sfnx.jsontypes import NULL, NUMBER, of
+from sfnx.jsontypes import NULL, NUMBER, STRING, Type, of
 from sfnx.locations import Origin
 from sfnx.module import module
 
@@ -165,3 +175,145 @@ def test_values_hold_still_unless_one_reads_its_state_or_what_is_not_known():
         for codes in itertools.product([*still, *moving], repeat=size):
             found = scope().holds_still([expression(code) for code in codes])
             assert found is not any(code in moving for code in codes), codes
+
+
+def function(code: str) -> ast.FunctionDef:
+    [node] = ast.parse(code).body
+    assert isinstance(node, ast.FunctionDef)
+    return node
+
+
+def test_after_branches_is_what_holds_on_every_one_that_gets_there():
+    bound = [
+        None,
+        expression("$a", type=of(NUMBER)),
+        expression("$a", type=of(NULL), boolean=True),
+        expression("$a", boolean=True),
+        expression("$b", type=of(NUMBER)),
+    ]
+    defined = [None, function("def f(): pass"), function("def f(): return 1")]
+    declared = [None, of(NUMBER), of(STRING)]
+    ways = [*itertools.product(bound, defined, declared)]
+    alone = [(way,) for way in ways]
+    for picked in [*alone, *itertools.product(ways, repeat=2)]:
+        paths = [
+            Flow(
+                {"a": variable} if variable else {},
+                {"a": kind} if kind else {},
+                [({"nth": nth}, "Next"), ({"nth": nth}, "Default")],
+                {"f": node} if node else {},
+                {f"before {nth}"},
+            )
+            for nth, (variable, node, kind) in enumerate(picked)
+        ]
+        before = copy.deepcopy([(p.bindings, p.tails, p.partial) for p in paths])
+        found = after_branches(paths)
+        assert [(p.bindings, p.tails, p.partial) for p in paths] == before
+
+        variables = [variable for variable, _, _ in picked]
+        partly = {f"before {nth}" for nth in range(len(paths))}
+        if len({v and v.code for v in variables}) == 1 and variables[0]:
+            kept = found.bindings["a"]
+            assert kept.code == variables[0].code
+            assert kept.boolean == all(v and v.boolean for v in variables)
+            kinds = [v.type.kinds if v and v.type else None for v in variables]
+            assert (kept.type.kinds if kept.type else None) == (
+                None if None in kinds else {k for each in kinds for k in each or ()}
+            )
+        else:
+            assert not found.bindings
+            partly |= {"a"} if any(variables) else set()
+        nodes = [node for _, node, _ in picked]
+        if nodes[0] and all(node is nodes[0] for node in nodes):
+            assert found.functions["f"] is nodes[0]
+        else:
+            assert not found.functions
+            partly |= {"f"} if any(nodes) else set()
+        assert found.partial == partly
+        said = [kind for _, _, kind in picked if kind]
+        assert {n: t.kinds for n, t in found.declared.items()} == (
+            {"a": {k for kind in said for k in kind.kinds}} if said else {}
+        )
+        assert found.tails == [tail for path in paths for tail in path.tails]
+
+
+def test_a_first_value_goes_where_the_state_still_fails_as_it_would():
+    sure = literal("written")
+    failing = expression("$number($x)", defined=True)
+    missing = expression("$x.k", total=True)
+    changing = expression("$random()", defined=True, total=True)
+    reads = expression("$v + 1")
+    passes_by = expression("$c ? $v : 1")
+    apart = expression("2")
+    for value, others in itertools.product(
+        [reads, passes_by, apart], [[], [apart], [failing, missing], [changing]]
+    ):
+        assert gives_way(sure, value, "v", others)
+        # The new value evaluates it, or another name takes it whole.
+        assert gives_way(failing, value, "v", others) is (
+            value is reads or failing in others
+        )
+        # What reads an undefined one may not fail.
+        assert gives_way(missing, value, "v", others) is (missing in others)
+        assert not gives_way(changing, value, "v", others)
+
+
+def test_a_loop_is_tried_with_the_types_it_needs_until_they_keep_changing():
+    kinds: list[Type | None] = [None, of(NUMBER), of(STRING)]
+    for of_a, of_b, head_a, head_b in itertools.product(kinds, repeat=4):
+        needed, head = {"a": of_a, "b": of_b}, {"a": head_a, "b": head_b, "c": None}
+        for attempts in [1, MAX_WIDENING - 1]:
+            assert widening(needed, head, attempts) == needed
+        for attempts in [MAX_WIDENING, MAX_WIDENING + 1]:
+            found = widening(needed, head, attempts)
+            assert found.keys() == needed.keys()
+            for name, kind in found.items():
+                assert kind is None or kind == needed[name] == head[name]
+                assert kind == needed[name] or needed[name] != head[name]
+
+
+def test_only_one_of_two_attempts_got_further_unless_both_stopped_at_one_place():
+    places = [*itertools.product([1, 2, 10], repeat=2)]
+    errors = [CompileError("wrong", line=line, column=at) for line, at in places]
+    for nth, first in enumerate(errors):
+        for later, second in enumerate(errors):
+            assert got_further(second, first) is (later > nth)
+
+
+def test_a_pass_is_named_after_the_first_name_unless_it_only_moves_a_loop_on():
+    node = ast.Pass()
+    for size in range(1, 5):
+        for roles in itertools.product(["value", "loop step"], repeat=size):
+            pending = Pending()
+            for nth, role in enumerate(roles):
+                origin = Origin(node, role)
+                pending = pending.adding(f"n{nth}", literal(nth), node, origin, None)
+            assert pending.base == ("n0" if "value" in roles else "next")
+
+
+def test_long_values_are_bound_only_where_that_makes_the_whole_shorter():
+    values = {
+        "a": expression("$sum($filter($xs, function($x) { $x > 10 }))"),
+        "b": expression("$join($map($xs, $string), ', and then ')"),
+        "c": expression("$k"),
+    }
+
+    def reading(names: tuple[str, ...], placed: dict[str, Expr]) -> Expr:
+        codes = [f"({placed[n].code})" if n in placed else f"${n}" for n in names]
+        return expression(" & ".join(["$z", *codes]))
+
+    for size in range(5):
+        for names in itertools.product(values, repeat=size):
+            plain, whole = reading(names, {}), reading(names, values)
+            found = scope().binding_long(
+                whole, plain, values, lambda placed, names=names: reading(names, placed)
+            )
+            again = {n for n in names if n != "c" and names.count(n) > 1}
+            assert {n for n in values if f"${n} := " in found.code} == again
+            assert shorter(found, whole) is bool(again)
+            for name in again:
+                assert found.code.count(values[name].code) == 1
+            # Where the others cannot be written in place, nothing is bound.
+            if again and again != set(values):
+                kept = scope().binding_long(whole, plain, values, lambda _: None)
+                assert kept is whole

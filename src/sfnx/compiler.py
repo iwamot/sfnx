@@ -10,7 +10,7 @@ import operator
 import re
 import symtable
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeGuard
@@ -217,6 +217,43 @@ class Flow:
     partial: set[str]
 
 
+def after_branches(paths: Sequence[Flow]) -> Flow:
+    """Where control is after the branches that reach there, one or more. A
+    variable is bound if every branch binds it to the same code, with the types
+    of all of them; the variables of two list loops read different expressions
+    under one name. A declaration belongs to the name, as the types of the
+    branches that declare it. A function is defined if every branch defines
+    the same one. What only some branches bind or define is partial."""
+    bindings = {}
+    for name in sorted(set[str].intersection(*(set(p.bindings) for p in paths))):
+        bound = [path.bindings[name] for path in paths]
+        if len({b.code for b in bound}) == 1:
+            bindings[name] = replace(
+                bound[0],
+                type=joined([b.type for b in bound]),
+                boolean=all(b.boolean for b in bound),
+            )
+    declared: dict[str, Type] = {}
+    for name in sorted(set[str]().union(*(p.declared for p in paths))):
+        kind = joined([p.declared[name] for p in paths if name in p.declared])
+        assert kind is not None
+        declared[name] = kind
+    functions = {
+        name: function
+        for name, function in paths[0].functions.items()
+        if all(path.functions.get(name) is function for path in paths)
+    }
+    return Flow(
+        bindings,
+        declared,
+        [tail for path in paths for tail in path.tails],
+        functions,
+        set[str]().union(*(p.partial for p in paths))
+        | set[str]().union(*(p.bindings for p in paths)) - bindings.keys()
+        | set[str]().union(*(p.functions for p in paths)) - functions.keys(),
+    )
+
+
 @dataclass
 class Loop:
     """A loop being compiled: the types at its head, the functions defined
@@ -227,6 +264,23 @@ class Loop:
     functions: frozenset[str] = frozenset()
     breaks: list[Flow] = field(default_factory=list)
     continues: list[Flow] = field(default_factory=list)
+
+
+def widening(
+    needed: dict[str, Type | None], head: dict[str, Type | None], attempts: int
+) -> dict[str, Type | None]:
+    """The types the head of a loop is tried with next: those the ways back to
+    it need. After a few attempts, a type that still changes is unknown."""
+    if attempts < MAX_WIDENING:
+        return needed
+    return {name: t if t == head[name] else None for name, t in needed.items()}
+
+
+def got_further(second: CompileError, first: CompileError) -> bool:
+    """Whether a second attempt at a loop, with no types known, met the line
+    that is wrong: one after where the first attempt stopped. On the same
+    place, the first names the types that were known."""
+    return (second.line, second.column) > (first.line, first.column)
 
 
 @dataclass
@@ -283,6 +337,15 @@ class Pending:
 
     def __bool__(self) -> bool:
         return bool(self.values)
+
+    @property
+    def base(self) -> str:
+        """What their Pass is named after. One that only moves a loop on is
+        named after that, as its counter already names the Pass that starts
+        the loop."""
+        assert self.first is not None
+        stepping = all(origin.role == "loop step" for origin in self.origins)
+        return "next" if stepping else self.first
 
     def adding(
         self,
@@ -587,11 +650,7 @@ class Scope:
         pending, self.pending = self.pending, Pending()
         if not pending:
             return
-        assert pending.node is not None and pending.first is not None
-        # A Pass that only moves a loop on is named after that, as its counter
-        # already names the Pass that starts the loop.
-        stepping = all(o.role == "loop step" for o in pending.origins)
-        first = "next" if stepping else pending.first
+        assert pending.node is not None
         assign: dict[str, object] = {
             self.spelling(k): value for k, value in pending.values.items()
         }
@@ -623,7 +682,7 @@ class Scope:
         state: dict[str, object] = {"Type": "Pass", "Assign": assign}
         if remarks:
             state = commented(state, "\n".join(remarks))
-        self.insert(first, state, node, origins)
+        self.insert(pending.base, state, node, origins)
 
     def fold(
         self,
@@ -1477,73 +1536,96 @@ class Scope:
         if declared is not None:
             self.declared[name] = declared
         # Assign evaluates every expression with the values from before the
-        # state, so one that reads a pending assignment reads its expression
-        # instead, as a hand-writer spells a path out again. One that changes on
-        # evaluation would give another value there, so it needs a state of its
-        # own, and so does a name assigned again, whose first value's Assign
-        # fails where the value fails, unless the new value evaluates it every
-        # time, as the test of `v = a if test(v) else v` does, and it never
-        # gives undefined, which a test reads without failing where the first
-        # Assign would fail. A first value that can neither fail nor be
-        # undefined, such as one written in the source, has nothing to
-        # evaluate, so the new value takes its place, and so does one that
-        # another pending name holds whole, which still evaluates it.
+        # state, so a name assigned again has a state of its own unless its
+        # first value gives way.
         first = self.pending.values.get(name)
         others = [v for n, v in self.pending.values.items() if n != name]
-        if (
-            first is not None
-            and not replaceable(first, value, self.spelling(name))
-            and not kept(first, others)
+        if first is not None and not gives_way(
+            first, value, self.spelling(name), others
         ):
             self.flush()
         reads = sorted(value.variables & self.pending.values.keys())
-        if reads and not any(self.pending.values[read].volatile for read in reads):
-            values = {r: self.pending.values[r] for r in reads}
-            substituted = self.read_as(value_node, values)
-            bound = self.bound_reads(value, values)
-            if bound:
-                placed = {r: v for r, v in values.items() if r not in bound}
-                binding = bound_in(
-                    self.read_as(value_node, placed) if placed else value,
-                    {self.spelling(r): values[r] for r in bound},
-                )
-                if shorter(binding, substituted):
-                    substituted = binding
-            # jsonata() reads a variable by its name, which no expression
-            # replaces.
-            if not substituted.variables & self.pending.values.keys():
-                value = substituted
+        value = self.read_past(value_node, value, reads)
         if value.variables & self.pending.values.keys():
             self.flush()
             reads = []
-        result = self.following()
-        folded = None
-        if result is not None and all(read in self.pending.folded for read in reads):
-            values = {r: self.pending.folded[r] for r in reads}
-            substituted = {**result.values, **values}
-            folded = self.read_result(Result({}, substituted, [], None), value_node)
-            plain = self.read_result(Result({}, result.values, [], None), value_node)
-            bound = [] if plain is None else self.bound_reads(plain, values)
-            if folded is not None and bound:
-                placed = {r: v for r, v in values.items() if r not in bound}
-                partly = self.read_result(
-                    Result({}, {**result.values, **placed}, [], None), value_node
-                )
-                if partly is not None:
-                    binding = bound_in(
-                        partly, {self.spelling(r): values[r] for r in bound}
-                    )
-                    if shorter(binding, folded):
-                        folded = binding
-        error, caught_value = self.catching(), None
-        if error is not None and all(read in self.pending.caught for read in reads):
-            error_output = expression("$states.errorOutput", type=ERROR_OUTPUT)
-            values = {r: self.pending.caught[r] for r in reads}
-            caught_value = self.read_as(value_node, {error: error_output, **values})
-        self.defer(name, value, target, self.here(), folded, caught_value)
+        folded = self.read_in_result(value_node, reads)
+        in_catchers = self.read_in_catchers(value_node, reads)
+        self.defer(name, value, target, self.here(), folded, in_catchers)
         self.hold_remark()
         self.bindings[name] = self.variable(name, known, value.boolean)
         self.partial.discard(name)
+
+    def read_past(self, value_node: ast.expr, value: Expr, reads: list[str]) -> Expr:
+        """A value that reads pending assignments, those in reads, as one that
+        reads their expressions instead, as a hand-writer spells a path out
+        again, for the state they share. The value as it is, for a state after
+        theirs, where one of them changes on evaluation, as it would give
+        another value there, or where jsonata() reads one by its name, which
+        no expression replaces."""
+        pending = self.pending.values
+        if not reads or any(pending[read].volatile for read in reads):
+            return value
+        values = {read: pending[read] for read in reads}
+        whole = self.read_as(value_node, values)
+        spelled = self.binding_long(
+            whole, value, values, lambda placed: self.read_as(value_node, placed)
+        )
+        return value if spelled.variables & pending.keys() else spelled
+
+    def read_in_result(self, value_node: ast.expr, reads: list[str]) -> Expr | None:
+        """A value as the Assign of the Task, Parallel or Map just added reads
+        it, with the pending assignments in reads as that Assign reads them.
+        None where it cannot go there."""
+        result = self.following()
+        folded = self.pending.folded
+        if result is None or not all(read in folded for read in reads):
+            return None
+
+        def reading(placed: Mapping[str, Expr]) -> Expr | None:
+            taken = {**result.values, **placed}
+            return self.read_result(Result({}, taken, [], None), value_node)
+
+        values = {read: folded[read] for read in reads}
+        whole = reading(values)
+        plain = reading({})
+        if whole is None or plain is None:
+            return whole
+        return self.binding_long(whole, plain, values, reading)
+
+    def read_in_catchers(self, value_node: ast.expr, reads: list[str]) -> Expr | None:
+        """A value as the Assign of the catchers that lead to the except clause
+        reads it, with the pending assignments in reads as that Assign reads
+        them. None where it cannot go there."""
+        error = self.catching()
+        held = self.pending.caught
+        if error is None or not all(read in held for read in reads):
+            return None
+        output = expression("$states.errorOutput", type=ERROR_OUTPUT)
+        return self.read_as(value_node, {error: output, **{r: held[r] for r in reads}})
+
+    def binding_long(
+        self,
+        whole: Expr,
+        plain: Expr,
+        values: dict[str, Expr],
+        reading: Callable[[dict[str, Expr]], Expr | None],
+    ) -> Expr:
+        """whole, a value with those it reads written at each read, or that
+        with the long ones bound at its start where it is shorter so. plain
+        reads each by its name, and reading gives the value with some of them
+        written at each read, None where it cannot."""
+        bound = self.bound_reads(plain, values)
+        if not bound:
+            return whole
+        placed = {name: v for name, v in values.items() if name not in bound}
+        partly = reading(placed) if placed else plain
+        if partly is None:
+            return whole
+        binding = bound_in(
+            partly, {self.spelling(name): values[name] for name in bound}
+        )
+        return binding if shorter(binding, whole) else whole
 
     def unpack(self, target: ast.Tuple, value_node: ast.expr) -> None:
         """a, b = ...: each name takes one element, all in one state. With a
@@ -1635,10 +1717,8 @@ class Scope:
         for name, value in zip(names, values, strict=True):
             first = self.pending.values.get(name)
             others = [v for n, v in zip(names, read, strict=True) if n != name]
-            if (
-                first is not None
-                and not replaceable(first, value, self.spelling(name))
-                and not kept(first, others)
+            if first is not None and not gives_way(
+                first, value, self.spelling(name), others
             ):
                 return None
         return read
@@ -2767,55 +2847,12 @@ class Scope:
         self.partial.update(path.partial)
 
     def join(self, paths: list[Flow]) -> None:
-        """Continue after branches. A variable is bound if every branch that
-        reaches here binds it to the same code, with the types of all of them;
-        the variables of two list loops read different expressions under one
-        name. A declaration belongs to the name, as the types of the branches
-        that declare it. A function is defined if every branch defines the same
-        one."""
+        """Continue after branches, as after_branches says."""
         reaching = [path for path in paths if path.tails]
-        if not reaching:
+        if reaching:
+            self.restore(after_branches(reaching))
+        else:
             self.graph.tails = []
-            return
-        common = set.intersection(*(set(path.bindings) for path in reaching))
-        everywhere = set().union(*(set(path.bindings) for path in reaching))
-        bindings = {}
-        for name in sorted(common):
-            first = reaching[0].bindings[name]
-            if any(path.bindings[name].code != first.code for path in reaching):
-                continue
-            declared = first.type
-            for path in reaching[1:]:
-                declared = union(declared, path.bindings[name].type)
-            boolean = all(path.bindings[name].boolean for path in reaching)
-            bindings[name] = replace(first, type=declared, boolean=boolean)
-        declared_types: dict[str, Type] = {}
-        for name in sorted(set().union(*(set(p.declared) for p in reaching))):
-            kinds = [p.declared[name] for p in reaching if name in p.declared]
-            kind: Type | None = kinds[0]
-            for more in kinds[1:]:
-                kind = union(kind, more)
-            assert kind is not None
-            declared_types[name] = kind
-        functions = {}
-        defined = set().union(*(set(p.functions) for p in reaching))
-        for name in defined:
-            candidates = [p.functions.get(name) for p in reaching]
-            first_function = candidates[0]
-            if first_function is not None and all(
-                candidate is first_function for candidate in candidates
-            ):
-                functions[name] = first_function
-        self.restore(
-            Flow(
-                bindings,
-                declared_types,
-                [t for p in reaching for t in p.tails],
-                functions,
-                set().union(*(p.partial for p in reaching)),
-            )
-        )
-        self.partial.update(everywhere - bindings.keys(), defined - functions.keys())
 
     def checkpoint(self) -> Checkpoint:
         return Checkpoint(
@@ -2901,10 +2938,8 @@ class Scope:
                 loop, needed = attempt()
             except CompileError as exc:
                 if first is not None:
-                    # The relaxed attempt failed too. The one that got further
-                    # met the line that is wrong; on the same line, the first
-                    # names the types that were known.
-                    if (exc.line, exc.column) > (first.line, first.column):
+                    # The relaxed attempt failed too.
+                    if got_further(exc, first):
                         raise
                     raise first from None
                 reassigned = assigned_names(body) & self.bindings.keys()
@@ -2918,11 +2953,7 @@ class Scope:
                 return
             self.rollback(saved)
             attempts += 1
-            if attempts >= MAX_WIDENING:
-                needed = {
-                    n: t if t == loop.head[n] else None for n, t in needed.items()
-                }
-            widened = needed
+            widened = widening(needed, loop.head, attempts)
 
     def enter_loop(self) -> Loop:
         """Start a loop at the current point, with the types there."""
@@ -3643,6 +3674,18 @@ def replaceable(first: Expr, value: Expr, spelled: str) -> bool:
         and first.defined
         and (first.total or strictness(value.code, spelled) is Strictness.ALWAYS)
     )
+
+
+def gives_way(first: Expr, value: Expr, spelled: str, others: list[Expr]) -> bool:
+    """Whether a pending first value of a name can go as the name takes a new
+    value in the same state, whose Assign then still fails where the first
+    value fails. The new value evaluates it every time, as the test of
+    `v = a if test(v) else v` does, and it never gives undefined, which a test
+    reads without failing where the first Assign would fail; it can neither
+    fail nor be undefined, such as one written in the source, so there is
+    nothing to evaluate; or another of the pending names, others, holds it
+    whole."""
+    return replaceable(first, value, spelled) or kept(first, others)
 
 
 def kept(first: Expr, others: list[Expr]) -> bool:
