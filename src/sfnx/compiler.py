@@ -138,6 +138,7 @@ UNNAMED_STATEMENTS = (
 # changing is taken as unknown.
 MAX_WIDENING = 8
 MAX_WAIT = 99_999_999
+MAX_BATCH_BYTES = 262_144
 # RFC 3339 with an uppercase T and Z, as Wait requires.
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z")
 # The functions whose calls are states of their own.
@@ -2207,18 +2208,15 @@ class Scope:
                 {"Resource"},
             )
         if "batch" in found:
-            batcher = literal_dict(
+            sizes = literal_dict(
                 translator,
                 found["batch"],
                 "batch",
                 {"MaxItemsPerBatch", "MaxInputBytesPerBatch"},
                 None,
             )
-            if not batcher:
-                raise CompileError(
-                    "batch sets MaxItemsPerBatch, MaxInputBytesPerBatch or both",
-                    found["batch"],
-                )
+            check_batch(sizes, found["batch"])
+            batcher: dict[str, object] = {**sizes}
             if arguments:
                 batcher["BatchInput"] = arguments
             state["ItemBatcher"] = batcher
@@ -3210,7 +3208,7 @@ def literal_dict(
     name: str,
     allowed: set[str] | None,
     required: set[str] | None,
-) -> dict[str, object]:
+) -> dict[str, Expr]:
     """A dict written out in the call, passed through as ASL: with none but the
     keys allowed, where they are given, and with every one required."""
     if node is None:
@@ -3218,7 +3216,7 @@ def literal_dict(
     node = translator.holds(node)
     if not isinstance(node, ast.Dict):
         raise CompileError(f"{name} is a dict written here: {name}={{...}}", node)
-    result: dict[str, object] = {}
+    result: dict[str, Expr] = {}
     for key, value in zip(node.keys, node.values, strict=True):
         if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
             raise CompileError(f"the keys of {name} are strings", key or value)
@@ -3294,6 +3292,24 @@ def child_reads(
         name: replace(step(read, name), defined=True, total=True) for name in parameters
     }
     return {**given, first: replace(given[first], type=item_type)}
+
+
+def check_batch(sizes: Mapping[str, Expr], node: ast.expr) -> None:
+    """A batch is limited by its items, by its bytes or by both, each a whole
+    number, and the bytes by 256 KiB."""
+    if not sizes:
+        raise CompileError(
+            "batch sets MaxItemsPerBatch, MaxInputBytesPerBatch or both", node
+        )
+    for name, value in sizes.items():
+        check_count(name, value, None, node)
+        size = value.template
+        if (
+            name == "MaxInputBytesPerBatch"
+            and isinstance(size, int)
+            and size > MAX_BATCH_BYTES
+        ):
+            raise CompileError(f"{name} is at most {MAX_BATCH_BYTES}", node)
 
 
 def check_count(name: str, value: Expr, high: int | None, node: ast.expr) -> None:

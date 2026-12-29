@@ -53,6 +53,7 @@ from sfnx.compiler import (
     changed_copy,
     changes_of,
     changing_call,
+    check_batch,
     check_count,
     check_plain,
     check_seconds,
@@ -509,6 +510,41 @@ def test_a_count_is_a_whole_number_and_a_percentage_any_up_to_a_hundred():
                 lambda v=value, h=high: check_count("n", v, h, node),
                 "n is a number, not ",
             )
+
+
+def test_a_batch_has_a_size_and_each_is_a_whole_number():
+    node = parsed("x")
+    sizes = ["MaxItemsPerBatch", "MaxInputBytesPerBatch"]
+    taken = [
+        literal(0),
+        literal(262144),
+        expression("$x"),
+        expression("$x", of(NUMBER)),
+    ]
+    refused = [
+        literal(-1),
+        literal(2.0),
+        literal(1.5),
+        literal("2"),
+        literal(None),
+        literal(True),
+    ]
+    for size in sizes:
+        for value in taken:
+            check_batch({size: value}, node)
+        for value in refused:
+            rejects(lambda s=size, v=value: check_batch({s: v}, node), f"{size} is a ")
+    for values in itertools.product([*taken, *refused], repeat=2):
+        batcher = dict(zip(sizes, values, strict=True))
+        wrong = [size for size, value in batcher.items() if value in refused]
+        if wrong:
+            rejects(lambda b=batcher: check_batch(b, node), f"{wrong[0]} is a ")
+        else:
+            check_batch(batcher, node)
+    over = literal(262145)
+    check_batch({"MaxItemsPerBatch": over}, node)
+    rejects(lambda: check_batch({"MaxInputBytesPerBatch": over}, node), "at most 2621")
+    rejects(lambda: check_batch({}, node), "batch sets MaxItemsPerBatch, MaxInput")
 
 
 def test_a_child_execution_is_standard_unless_a_type_is_written():
