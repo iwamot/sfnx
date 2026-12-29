@@ -293,14 +293,50 @@ def check_states(machine: Mapping[str, object], language: str) -> None:
             ("ResultWriter", WRITER),
             ("ItemBatcher", BATCHER),
         ]:
-            if isinstance(state.get(key), dict):
+            if key in state:
+                if not isinstance(state[key], dict):
+                    raise Unsupported(
+                        f"{name}: {key} is run by sfnx.testing only written as an"
+                        " object"
+                    )
                 check_fields(f"{name}.{key}", state[key], allowed)
+        if kind == "Map":
+            check_interpreted(name, state)
         for branch in state.get("Branches", []):
             check_fields(f"{name}.Branches", branch, BRANCH)
             check_states(branch, language)
         if "ItemProcessor" in state:
             check_fields(f"{name}.ItemProcessor", state["ItemProcessor"], PROCESSOR)
             check_states(state["ItemProcessor"], language)
+
+
+def check_interpreted(name: str, state: Mapping[str, object]) -> None:
+    """What the fields of a Map say together that run() does not interpret:
+    Items beside an ItemReader, and a WriterConfig without a Resource whose
+    result is not known here. The documentation shows neither JSON Lines as
+    the output of a state nor what FLATTEN makes of a failed execution there,
+    and NONE gives the metadata of executions, which a local run has none of."""
+    if "ItemReader" in state and "Items" in state:
+        raise Unsupported(f"{name}: Items is not run with an ItemReader")
+    writer = state.get("ResultWriter")
+    if not isinstance(writer, dict) or set(writer) != {"WriterConfig"}:
+        return
+    config = writer["WriterConfig"]
+    if config not in [
+        {"Transformation": how, "OutputType": "JSON"} for how in ("COMPACT", "FLATTEN")
+    ]:
+        raise Unsupported(
+            f"{name}.ResultWriter: WriterConfig without a Resource is run by"
+            " sfnx.testing only with a Transformation of COMPACT or FLATTEN and"
+            " an OutputType of JSON"
+        )
+    if config["Transformation"] == "FLATTEN" and (
+        "ToleratedFailureCount" in state or "ToleratedFailurePercentage" in state
+    ):
+        raise Unsupported(
+            f"{name}.ResultWriter: FLATTEN without a Resource is not run by"
+            " sfnx.testing in a Map that tolerates failures"
+        )
 
 
 def check_fields(
@@ -400,6 +436,7 @@ def check_valid(machine: Mapping[str, object], outer: frozenset[str]) -> None:
                         f"{name}: {variable} is assigned on the way into this"
                         " branch, and a branch cannot assign it again"
                     )
+        check_resources(name, state)
         if state["Type"] in {"Parallel", "Map"}:
             into = reaching(states, name)
             before = {
@@ -412,6 +449,31 @@ def check_valid(machine: Mapping[str, object], outer: frozenset[str]) -> None:
             branches = state.get("Branches") or [state["ItemProcessor"]]
             for branch in branches:
                 check_valid(branch, outer | before)
+
+
+def check_resources(name: str, state: Mapping[str, object]) -> None:
+    """An ItemReader has a Resource, and a ResultWriter has Resource and
+    Arguments, which say where to write the results, WriterConfig, which says
+    how to format them, or all three (AWS documentation). Arguments name the
+    Bucket and the Prefix, which Step Functions needs too (measured)."""
+    reader = state.get("ItemReader")
+    if isinstance(reader, dict) and "Resource" not in reader:
+        raise InvalidDefinition(f"{name}.ItemReader: there is no Resource")
+    writer = state.get("ResultWriter")
+    if not isinstance(writer, dict):
+        return
+    if not writer or ("Resource" in writer) != ("Arguments" in writer):
+        raise InvalidDefinition(
+            f"{name}.ResultWriter: it needs Resource and Arguments,"
+            " WriterConfig, or all three"
+        )
+    arguments = writer.get("Arguments")
+    if isinstance(arguments, dict):
+        for key in ("Bucket", "Prefix"):
+            if key not in arguments:
+                raise InvalidDefinition(
+                    f"{name}.ResultWriter: there is no {key} in Arguments"
+                )
 
 
 def transitions(state: Mapping[str, object]) -> list[tuple[object, dict[str, object]]]:
@@ -1490,7 +1552,8 @@ def run_map(
     result with its error and counts each of its items as failed; unless the
     thresholds tolerate them, the Map fails with
     States.ExceedToleratedFailureThreshold. With a ResultWriter, the result is
-    where the results were written."""
+    where the results were written, or, where it has WriterConfig alone and
+    writes nothing, the results as that formats them."""
     processor = state["ItemProcessor"]
     assert isinstance(processor, dict)
     config = processor.get("ProcessorConfig", {})
@@ -1562,9 +1625,11 @@ def run_map(
     if exceeds(failed, len(entries), count, percentage):
         raise Failure("States.ExceedToleratedFailureThreshold", EXCEEDED)
     if "ResultWriter" in state:
-        return written(
-            state.get("Label", "map"), value(state["ResultWriter"], variables, frame)
-        )
+        writer = value(state["ResultWriter"], variables, frame)
+        assert isinstance(writer, dict)
+        if "Resource" not in writer:
+            return formatted(results, writer["WriterConfig"]["Transformation"])
+        return written(state.get("Label", "map"), writer)
     return results
 
 
@@ -1622,9 +1687,22 @@ def batches(selected: list[object], batcher: object) -> list[tuple[object, int]]
     ]
 
 
+def formatted(results: list[object], transformation: object) -> list[object]:
+    """The results of a Map as a WriterConfig without a Resource gives them:
+    as they are with COMPACT, and with FLATTEN the items of each list in its
+    place (AWS documentation)."""
+    if transformation == "COMPACT":
+        return results
+    return [
+        item
+        for result in results
+        for item in (result if isinstance(result, list) else [result])
+    ]
+
+
 def written(label: object, writer: object) -> dict[str, object]:
-    """The result of a Map with a ResultWriter: where Step Functions would
-    write the results."""
+    """The result of a Map whose ResultWriter has a Resource: where Step
+    Functions would write the results."""
     assert isinstance(writer, dict)
     arguments = writer["Arguments"]
     return {

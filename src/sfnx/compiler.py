@@ -2252,13 +2252,15 @@ class Scope:
             **processor,
         }
         if "result" in found:
-            state["ResultWriter"] = literal_dict(
+            writer = literal_dict(
                 translator,
                 found["result"],
                 "result",
                 {"Resource", "Arguments", "WriterConfig"},
                 None,
             )
+            check_writer(writer, found["result"])
+            state["ResultWriter"] = writer
             return state, None
         return state, of(ARRAY, items=joined(returned))
 
@@ -3229,6 +3231,24 @@ def literal_dict(
     if missing:
         raise CompileError(f"{name} needs {', '.join(sorted(missing))}", node)
     return result
+
+
+def check_writer(writer: Mapping[str, object], node: ast.expr) -> None:
+    """A ResultWriter has Resource and Arguments, which say where to write the
+    results, WriterConfig, which says how to format them, or all three (AWS
+    documentation). Arguments written as a dict name the Bucket and the Prefix,
+    which Step Functions needs too (measured)."""
+    if not writer or ("Resource" in writer) != ("Arguments" in writer):
+        raise CompileError(
+            "result sets Resource and Arguments, WriterConfig, or all three", node
+        )
+    arguments = writer.get("Arguments")
+    if isinstance(arguments, Expr) and isinstance(arguments.template, dict):
+        missing = {"Bucket", "Prefix"} - arguments.template.keys()
+        if missing:
+            raise CompileError(
+                f"the Arguments of result need {', '.join(sorted(missing))}", node
+            )
 
 
 def written_items(node: ast.Call, sourced: bool) -> ast.expr | None:

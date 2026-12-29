@@ -57,6 +57,7 @@ from sfnx.compiler import (
     check_plain,
     check_seconds,
     check_timestamp,
+    check_writer,
     child_reads,
     composed,
     conditional_assignment,
@@ -409,6 +410,33 @@ def test_a_dict_of_an_option_is_passed_on_with_the_keys_it_takes_and_needs():
             lambda c=code: literal_dict(translator, parsed(c), "source", None, None),
             "the keys of source are strings",
         )
+
+
+def test_a_result_writer_has_the_fields_the_documentation_lets_it_have():
+    node = parsed("x")
+    names = ["Resource", "Arguments", "WriterConfig"]
+    saved = {"Resource", "Arguments"}
+    takes = [saved, {"WriterConfig"}, {*saved, "WriterConfig"}]
+    needed = ["Bucket", "Prefix"]
+    for size, count in itertools.product(range(4), range(3)):
+        for fields, keys in itertools.product(
+            itertools.combinations(names, size), itertools.combinations(needed, count)
+        ):
+            written = dict.fromkeys(keys, "{% $x %}")
+            for template in [written, "{% $x %}"]:
+                arguments = replace(expression("$x"), template=template)
+                writer = dict.fromkeys(fields, arguments)
+
+                def check(writer: dict[str, object] = writer) -> None:
+                    check_writer(writer, node)
+
+                missing = sorted(set(needed) - set(keys))
+                if set(fields) not in takes:
+                    rejects(check, "result sets Resource and Arguments, WriterConfig,")
+                elif "Arguments" in fields and template is written and missing:
+                    rejects(check, f"Arguments of result need {', '.join(missing)}")
+                else:
+                    check()
 
 
 def test_items_are_refused_only_where_no_value_of_their_type_is_run_over():
