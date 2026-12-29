@@ -109,3 +109,59 @@ def test_assignments_wait_once_there_is_one():
     assert not Pending()
     assert not Pending(remarks=("why",), named=("Name", ast.Pass()))
     assert Pending({"a": literal(None)})
+
+
+def test_a_transition_holds_what_runs_only_along_it_and_fails_as_it_would_after():
+    safe = expression("$x", defined=True, total=True)
+    failing = expression("$number($x)", defined=True)
+    missing = expression("$x.k", total=True)
+    handlers = [
+        [],
+        ["States.TaskFailed"],
+        ["States.ALL"],
+        ["States.QueryEvaluationError"],
+    ]
+    for size in range(3):
+        for picked in itertools.product([safe, failing, missing], repeat=size):
+            values = list(picked)
+            cannot_fail = all(value is safe for value in values)
+            for key in ["Next", "Default"]:
+                assert scope().can_hold({}, key, values)
+                assert scope().can_hold({"Type": "Pass"}, key, values)
+                assert scope().can_hold({"Type": "Wait"}, key, values)
+                assert not scope().can_hold({"Type": "Succeed"}, key, values)
+                choice = scope().can_hold({"Type": "Choice"}, key, values)
+                assert choice is (key == "Default")
+            for kind, field, names in itertools.product(
+                ["Task", "Parallel", "Map"], ["Catch", "Retry"], handlers
+            ):
+                state: dict[str, object] = {"Type": kind}
+                if names:
+                    state[field] = [{"ErrorEquals": names}]
+                # A handler of these would take a failure of the values.
+                takes = names in [["States.ALL"], ["States.QueryEvaluationError"]]
+                held = scope().can_hold(state, "Next", values)
+                assert held is (cannot_fail or not takes), (state, values)
+
+
+def test_values_hold_still_unless_one_reads_its_state_or_what_is_not_known():
+    still = [
+        "1",
+        "$x",
+        "$now()",
+        "$random()",
+        "$states.context.Execution.Id",
+        "$states.context.StateMachine.Name",
+    ]
+    moving = [
+        "$states",
+        "$states.context",
+        "$states.context.State.Name",
+        "$x & $states.context.State.EnteredTime",
+        "$eval($x)",
+        "$x +",
+    ]
+    for size in range(4):
+        for codes in itertools.product([*still, *moving], repeat=size):
+            found = scope().holds_still([expression(code) for code in codes])
+            assert found is not any(code in moving for code in codes), codes

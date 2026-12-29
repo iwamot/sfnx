@@ -31,6 +31,7 @@ from sfnx.syntax import (
     facts,
     filled_from_context,
     filling,
+    filtered,
     lone_variable,
     looser_than_and,
     may_fill,
@@ -912,6 +913,18 @@ def test_a_step_binds_the_names_written_after_it():
             {f"o_{name}" for name in other},
             set(),
         ]
+
+
+def test_a_step_is_filtered_by_what_is_written_after_it():
+    after = ["", "[0]", "[k = 1]", "[0][1]", "@$e", "#$j", "@$e#$j", "[0]#$j"]
+    for first, second in itertools.product(after, repeat=2):
+        steps = node_of(f"$xs{first}.ys{second.replace('$', '$o_')}.zs").steps
+        assert steps is not None
+        assert [filtered(step) for step in steps] == [
+            bool(first),
+            bool(second),
+            False,
+        ], (first, second)
 
 
 def test_the_nodes_right_under_one_are_what_is_written_in_it():
