@@ -2318,7 +2318,7 @@ class Scope:
             function, frozenset(a.arg for a in function.args.args)
         )
         parameters = [a.arg for a in function.args.args]
-        arguments = self.literal_dict(translator, found.get("args"), "args", None, None)
+        arguments = literal_dict(translator, found.get("args"), "args", None, None)
         if not parameters or set(parameters[1:]) != set(arguments):
             raise CompileError(
                 "the function of distributed_map takes the item first and then "
@@ -2343,7 +2343,7 @@ class Scope:
             item_type = item_type_of("distributed_map", items, items_node)
             state["Items"] = items
         else:
-            state["ItemReader"] = self.literal_dict(
+            state["ItemReader"] = literal_dict(
                 translator,
                 found["source"],
                 "source",
@@ -2351,7 +2351,7 @@ class Scope:
                 {"Resource"},
             )
         if "batch" in found:
-            batcher = self.literal_dict(
+            batcher = literal_dict(
                 translator,
                 found["batch"],
                 "batch",
@@ -2394,7 +2394,7 @@ class Scope:
             **processor,
         }
         if "result" in found:
-            state["ResultWriter"] = self.literal_dict(
+            state["ResultWriter"] = literal_dict(
                 translator,
                 found["result"],
                 "result",
@@ -2403,32 +2403,6 @@ class Scope:
             )
             return state, None
         return state, of(ARRAY, items=joined(returned))
-
-    def literal_dict(
-        self,
-        translator: Translator,
-        node: ast.expr | None,
-        name: str,
-        allowed: set[str] | None,
-        required: set[str] | None,
-    ) -> dict[str, object]:
-        """A dict written out in the call, passed through as ASL."""
-        if node is None:
-            return {}
-        node = translator.holds(node)
-        if not isinstance(node, ast.Dict):
-            raise CompileError(f"{name} is a dict written here: {name}={{...}}", node)
-        result: dict[str, object] = {}
-        for key, value in zip(node.keys, node.values, strict=True):
-            if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
-                raise CompileError(f"the keys of {name} are strings", key or value)
-            if allowed is not None and key.value not in allowed:
-                raise CompileError(f"{name} takes {', '.join(sorted(allowed))}", key)
-            result[key.value] = translator.expr(value)
-        missing = (required or set()) - result.keys()
-        if missing:
-            raise CompileError(f"{name} needs {', '.join(sorted(missing))}", node)
-        return result
 
     def fail(self, node: ast.Raise) -> None:
         """raise as Fail: the class names the Error, the message is the Cause."""
@@ -3448,6 +3422,33 @@ def label(node: ast.expr) -> str:
             node,
         )
     return text
+
+
+def literal_dict(
+    translator: Translator,
+    node: ast.expr | None,
+    name: str,
+    allowed: set[str] | None,
+    required: set[str] | None,
+) -> dict[str, object]:
+    """A dict written out in the call, passed through as ASL: with none but the
+    keys allowed, where they are given, and with every one required."""
+    if node is None:
+        return {}
+    node = translator.holds(node)
+    if not isinstance(node, ast.Dict):
+        raise CompileError(f"{name} is a dict written here: {name}={{...}}", node)
+    result: dict[str, object] = {}
+    for key, value in zip(node.keys, node.values, strict=True):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            raise CompileError(f"the keys of {name} are strings", key or value)
+        if allowed is not None and key.value not in allowed:
+            raise CompileError(f"{name} takes {', '.join(sorted(allowed))}", key)
+        result[key.value] = translator.expr(value)
+    missing = (required or set()) - result.keys()
+    if missing:
+        raise CompileError(f"{name} needs {', '.join(sorted(missing))}", node)
+    return result
 
 
 def written_items(node: ast.Call, sourced: bool) -> ast.expr | None:

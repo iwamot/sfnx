@@ -1589,3 +1589,25 @@ def test_the_state_of_a_task_holds_what_it_is_given():
                     else:
                         assert state.pop(fields[name]) == value
                 assert not state
+
+
+def test_a_state_of_other_functions_is_the_one_composed_with_its_retry():
+    asked: list[tuple[Translator, ast.Call, str]] = []
+
+    def compose(
+        translator: Translator, call: ast.Call, kind: str
+    ) -> tuple[dict[str, object], Type | None]:
+        asked.append((translator, call, kind))
+        return {"Type": kind}, results[kind]
+
+    results = {"parallel": NUMBERS, "inline_map": STRINGS, "distributed_map": None}
+    names = {"parallel": "parallel", "inline_map": "map", "distributed_map": "map"}
+    translator = replace(knowing(), compose=compose)
+    for kind, retry in itertools.product(results, [None, "[r]"]):
+        call = called(f"{kind}(f, v{'' if retry is None else f', retry={retry}'})")
+        made = translator.composed_call(call, kind)
+        assert asked.pop() == (translator, call, kind)
+        assert not asked
+        assert (made.node, made.name) == (call, names[kind])
+        assert (made.state, made.type) == ({"Type": kind}, results[kind])
+        assert (made.retry and ast.unparse(made.retry)) == retry
