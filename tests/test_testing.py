@@ -1904,3 +1904,18 @@ def test_an_expression_reads_only_the_fields_allowed_wherever_it_is():
                 testing.check_expressions("s.Output", broken, frozenset(fields))
             # Text without the signs is no expression.
             testing.check_expressions("s.Output", wrap(code + " ("), frozenset())
+
+
+def test_a_regular_expression_is_read_as_step_functions_reads_it():
+    def output(code: str) -> testing.Execution:
+        state = {"Type": "Succeed", "Output": f"{{% {code} %}}"}
+        return testing.run(machine(state), {})
+
+    assert output("$contains('ABC', /abc/i)").output is False
+    # It fails when it is matched only.
+    refused = "$contains('ab', /a(?=b)/)"
+    assert output(refused).error == "States.QueryEvaluationError"
+    assert output(f"false ? {refused} : 1").output == 1
+    # One that is not read says so before anything runs.
+    with pytest.raises(testing.Unsupported):
+        output("false ? $contains('é', /\\p{L}/) : 1")
