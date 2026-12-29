@@ -96,7 +96,7 @@ Every state type, with the fields it has in JSONata mode:
 - **On a Map, inline or distributed**: `Items`, `ItemReader`, `ItemSelector`, `ItemBatcher`, `ResultWriter`, `Label` and the tolerated failures.
 - **The rest**: `Choices` and `Default` on a Choice, `Seconds` and `Timestamp` on a Wait, `Error` and `Cause` on a Fail, and `Next` and `End`.
 
-`Comment`, `MaxConcurrency`, `Credentials`, the timing fields of a retrier, and the timeouts of a Task are read and have nothing to do in a local run. A field outside these raises `Unsupported`, the fields of JSONPath mode (`Parameters`, `ResultPath`, `InputPath`, ...) among them.
+`MaxConcurrency` is evaluated, and fails the state where it is not a whole number of 0 or more, as in Step Functions, but changes nothing else. `Comment`, `Credentials`, the timing fields of a retrier, and the timeouts of a Task are read and have nothing to do in a local run. A field outside these raises `Unsupported`, the fields of JSONPath mode (`Parameters`, `ResultPath`, `InputPath`, ...) among them.
 
 The Context Object has the fields it has in Step Functions, with `Execution.Input` the input given and placeholder values that do not change within a run and, but for `start_time`, are the same on every run (see [where a local run differs](#where-a-local-run-differs)):
 
