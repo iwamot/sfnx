@@ -3,8 +3,9 @@
 Step Functions takes the syntax of RE2, and ignores the i and m written after a
 regular expression (measured on 2026-12-29)."""
 
+import itertools
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import NoReturn
 
 import jsonata
@@ -53,11 +54,63 @@ def engine(pattern: str, flags: RegexFlags) -> CompiledPattern:
     """What jsonata-python matches a regular expression with. One that Step
     Functions refuses fails when it is matched, not when it is read."""
     try:
-        return re.compile(python_pattern(pattern))
+        return Matching(re.compile(python_pattern(pattern)))
     except Refused as exc:
         return Failing(f"/{pattern}/: {exc}")
     except (Unread, re.error) as exc:
         raise Unread(f"/{pattern}/: {exc}") from exc
+
+
+class Matching:
+    """A pattern with the matches Step Functions finds in a text."""
+
+    def __init__(self, compiled: re.Pattern[str]) -> None:
+        self.compiled = compiled
+
+    def search(self, string: str) -> re.Match[str] | None:
+        return self.compiled.search(string)
+
+    def finditer(self, string: str) -> Iterator[re.Match[str]]:
+        return matches(self.compiled, string)
+
+    def sub(
+        self, repl: str | Callable[[re.Match[str]], str], string: str, count: int = 0
+    ) -> str:
+        found = first(matches(self.compiled, string), count)
+        given = [m.expand(repl) if isinstance(repl, str) else repl(m) for m in found]
+        pairs = zip(apart(string, found), [*given, ""], strict=True)
+        return "".join(piece for pair in pairs for piece in pair)
+
+    def split(self, string: str, maxsplit: int = 0) -> list[str]:
+        return apart(string, first(matches(self.compiled, string), maxsplit))
+
+
+def matches(compiled: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """The matches in a text. None is looked for after one that reaches the end
+    of the text, and an empty one after another fails."""
+    at = 0
+    match = compiled.search(text)
+    while match:
+        yield match
+        at = match.end()
+        match = compiled.search(text, at) if at < len(text) else None
+        if match and not match[0]:
+            raise jsonata.JException("the regular expression matches nothing", at)
+
+
+def first(found: Iterator[re.Match[str]], count: int) -> list[re.Match[str]]:
+    """As many matches as count, or every one where it is 0. The one after them
+    is looked for too, and may fail."""
+    if not count:
+        return list(found)
+    return list(itertools.islice(found, count + 1))[:count]
+
+
+def apart(text: str, found: Sequence[re.Match[str]]) -> list[str]:
+    """What is before, between and after the matches in a text."""
+    starts = [0, *(match.end() for match in found)]
+    ends = [*(match.start() for match in found), len(text)]
+    return [text[start:end] for start, end in zip(starts, ends, strict=True)]
 
 
 class Failing:
