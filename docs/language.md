@@ -597,7 +597,7 @@ Numbers are doubles, and JSON has no infinity, no complex number and no set. Wha
 
 ### Text is read as Step Functions reads it
 
-Positions and lengths count UTF-16 units, not code points, and a regular expression is read [as RE2 reads it](design.md#jsonata-in-step-functions): `\s` is the ASCII whitespace, and the `i` and `m` after one are ignored, so write `/(?i)abc/` for `/abc/i`. `$length` counts code points, so no arithmetic on positions makes the two agree.
+Positions and lengths count UTF-16 units, not code points, and a regular expression is read [as RE2 reads it](design.md#jsonata-in-step-functions): `\s` is the ASCII whitespace, and the `i` and `m` after one are ignored, so write `/(?i)abc/` for `/abc/i`. An `i` or an `m` there is a compile error, and so is a regular expression Step Functions fails on, such as one that looks ahead (`/a(?=b)/`). `$length` counts code points, so no arithmetic on positions makes the two agree.
 
 | Source | Value | ASL result | CPython result |
 |---|---|---|---|

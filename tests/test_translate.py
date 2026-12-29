@@ -1158,3 +1158,22 @@ def test_an_import_that_is_missing_is_one_that_python_reads_the_function_with():
         node = parsed(other)
         assert isinstance(node, ast.Attribute)
         translator().check_module_import(node)
+
+
+def test_a_regular_expression_step_functions_misreads_is_refused_in_jsonata():
+    for pattern, says in [
+        ("/a/", None),
+        ("/(?i)a/", None),
+        ("/a/i", "/(?i)a/"),
+        ("/a(?=b)/", "RE2"),
+    ]:
+        for form in ["jsonata('$contains($s, {})', s='a')", "jsonata('{}')"]:
+            node = parsed(form.format(pattern))
+            assert isinstance(node, ast.Call)
+            if says is None:
+                assert pattern in translator().jsonata(node).code
+                continue
+            with pytest.raises(CompileError) as raised:
+                translator().jsonata(node)
+            assert says in raised.value.message
+            assert raised.value.column == node.col_offset + 1

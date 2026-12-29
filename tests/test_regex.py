@@ -190,3 +190,34 @@ def test_the_pieces_of_a_pattern_that_means_the_same_in_re_are_its_own():
         pattern = "".join(parts)
         assert regex.python_pattern(pattern) == pattern
         assert "".join(regex.translated(pattern)) == pattern
+
+
+def test_a_problem_is_told_for_what_step_functions_reads_otherwise_or_fails_on():
+    for i, m in itertools.product([False, True], repeat=2):
+        flags = RegexFlags(case_insensitive=i, multiline=m)
+        letters = "i" * i + "m" * m
+        for pattern, _, given in MEASURED:
+            told = regex.problem(pattern, flags)
+            if given is None:
+                assert told is not None and f"/{pattern}/" in told and "RE2" in told
+            else:
+                assert (told is None) == (not letters), pattern
+                assert told is None or told.endswith(f": /(?{letters}){pattern}/")
+        for pattern in UNREAD:
+            assert (regex.problem(pattern, flags) is None) == (not letters), pattern
+
+
+def test_code_is_misread_where_its_first_regular_expression_with_a_problem_is():
+    fine = ["/a/", "/[/]i/", "/a$/", r"/\p{L}/"]
+    wrong = {"/a/i": "(?i)", "/b$/m": "(?m)", "/c/im": "(?im)", "/d(?=e)/": "RE2"}
+    around = ["$contains($s, {})", "$replace($s, {}, '')", "[1/2/3, $match($s, {})]"]
+    for form in around:
+        for one, other in itertools.product([*fine, *wrong], repeat=2):
+            code = f"{form.format(one)} & {form.format(other)}"
+            told = regex.misread(code)
+            says = next((wrong[each] for each in (one, other) if each in wrong), None)
+            assert (told is None) == (says is None), code
+            assert says is None or (told is not None and says in told), code
+    # Not regular expressions: a string, a comment, a division, no JSONata.
+    for code in ["'/a/i'", "$s /* /a/i */", "$i/2/i", "$x(", "/a/i $", "", "/* /a/i"]:
+        assert regex.misread(code) is None, code

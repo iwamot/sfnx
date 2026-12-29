@@ -8,7 +8,10 @@ from collections.abc import Iterator
 from typing import NoReturn
 
 import jsonata
+from jsonata.parser import Parser
 from jsonata.regex_engine import CompiledPattern, RegexFlags
+
+from sfnx.syntax import readable
 
 # What a class of characters is, inside the brackets of another.
 CLASSES = {
@@ -79,6 +82,45 @@ class Failing:
         self.fail()
 
 
+def misread(code: str) -> str | None:
+    """What is wrong with the first regular expression in JSONata that Step
+    Functions fails on or reads otherwise than it is written, and what to write
+    instead. None where there is none, or where the code cannot be read."""
+    found: list[tuple[str, RegexFlags]] = []
+
+    def noted(pattern: str, flags: RegexFlags) -> CompiledPattern:
+        found.append((pattern, flags))
+        return re.compile("")
+
+    try:
+        Parser().parse(readable(code), noted)
+    except (jsonata.JException, IndexError):
+        return None
+    problems = (problem(pattern, flags) for pattern, flags in found)
+    return next((told for told in problems if told is not None), None)
+
+
+def problem(pattern: str, flags: RegexFlags) -> str | None:
+    """What is wrong with a regular expression in Step Functions, and what to
+    write instead, or None where it is read as it is written."""
+    try:
+        python_pattern(pattern)
+    except Refused as exc:
+        return (
+            f"Step Functions fails when it matches /{pattern}/, as it takes the "
+            f"syntax of RE2 and {exc}; write the expression without that"
+        )
+    except Unread:
+        pass
+    letters = "i" * flags.case_insensitive + "m" * flags.multiline
+    if letters:
+        return (
+            f"Step Functions ignores the {letters} after /{pattern}/; write "
+            f"it inside: /(?{letters}){pattern}/"
+        )
+    return None
+
+
 def python_pattern(pattern: str) -> str:
     """The pattern of re that matches what a pattern does in Step Functions."""
     return "".join(translated(pattern))
@@ -112,18 +154,18 @@ def translated(pattern: str) -> Iterator[str]:
         elif token["flags"]:
             on, off = token["on"], token["off"] or ""
             if set(on + off) - set("imsU"):
-                raise Refused(f"{text} is not in its syntax")
+                raise Refused(f"{text} is not in it")
             if token["end"] == ")" and token.start() == 0 and not off and "U" not in on:
                 multiline = "m" in on
             elif token["end"] == ")" or set(on + off) & set("mU"):
                 raise Unread(f"{text} is not supported here")
             yield text
         elif token["extension"]:
-            raise Refused(f"{pattern[token.start() :][:4]} is not in its syntax")
+            raise Refused(f"{pattern[token.start() :][:4]} is not in it")
         elif token["repeat"]:
             counts = [int(count) for count in (token["least"], token["most"]) if count]
             if repeated or any(count > MOST_REPEATS for count in counts):
-                raise Refused(f"{text} is not in its syntax here")
+                raise Refused(f"{text} is not in it there")
             yield text
         elif text == "$" and not multiline:
             yield "\\Z"
@@ -151,5 +193,5 @@ def escaped(character: str, in_class: bool) -> str:
     if character in ANCHORS and not in_class:
         return ANCHORS[character]
     if character.isascii() and character.isalnum():
-        raise Refused(f"\\{character} is not in its syntax")
+        raise Refused(f"\\{character} is not in it")
     return re.escape(character)
