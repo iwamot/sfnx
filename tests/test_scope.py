@@ -3,6 +3,7 @@
 import ast
 import copy
 import itertools
+import json
 
 import pytest
 
@@ -20,8 +21,8 @@ from sfnx.compiler import (
 from sfnx.diagnostics import CompileError
 from sfnx.expressions import Expr, expression, literal
 from sfnx.graph import Graph
-from sfnx.jsontypes import NULL, NUMBER, STRING, Type, of
-from sfnx.locations import Origin
+from sfnx.jsontypes import BOOLEAN, NULL, NUMBER, STRING, Type, of
+from sfnx.locations import PREFIX, Locations, Origin
 from sfnx.module import module
 
 
@@ -329,3 +330,100 @@ def test_pending_assignments_are_there_from_the_first_to_the_last():
         for name in ["a", "a", "b"]:
             pending = pending.adding(name, literal(None), node, Origin(node), node)
             assert pending
+
+
+def test_the_options_of_a_call_are_the_ones_it_takes_as_written():
+    names = ["retry", "label", "batch"]
+    for size, allowed_size in itertools.product(range(4), repeat=2):
+        for given, allowed in itertools.product(
+            itertools.permutations(names, size),
+            itertools.combinations(names, allowed_size),
+        ):
+            written = ", ".join(f"{name}={name}_value" for name in given)
+            node = ast.parse(f"m(f, xs, {written})", mode="eval").body
+            assert isinstance(node, ast.Call)
+            unknown = [k for k in node.keywords if k.arg not in allowed]
+            if not unknown:
+                found = scope().options(node, {*allowed})
+                assert [*found.items()] == [(k.arg, k.value) for k in node.keywords]
+                continue
+            with pytest.raises(CompileError, match="this map takes ") as raised:
+                scope().options(node, {*allowed})
+            assert raised.value.column == unknown[0].col_offset + 1
+    # What ** unpacks names no option here.
+    node = ast.parse("m(f, xs, **given)", mode="eval").body
+    assert isinstance(node, ast.Call)
+    with pytest.raises(CompileError, match="this map takes "):
+        scope().options(node, {*names})
+
+
+def test_the_counts_of_a_map_are_the_numbers_step_functions_takes():
+    """A limit of concurrency and a tolerated count are whole numbers from 0
+    on, and a tolerated percentage is a number from 0 to 100."""
+    fields = {
+        "max_concurrency": "MaxConcurrency",
+        "tolerated_failure_count": "ToleratedFailureCount",
+        "tolerated_failure_percentage": "ToleratedFailurePercentage",
+    }
+    whole = {"0": True, "1": True, "101": True, "-1": False, "2.5": False}
+    percentage = {"0": True, "2.5": True, "100": True, "-1": False, "100.5": False}
+    either = {"n": True, "n + 1": True, "unknown": True}
+    either |= dict.fromkeys(["None", "True", "'5'", "s", "t", "maybe", "[1]"], False)
+    given = scope()
+    kinds: dict[str, Type | None] = {
+        "n": of(NUMBER),
+        "s": of(STRING),
+        "t": of(BOOLEAN),
+        "maybe": Type(frozenset({NUMBER, NULL})),
+        "unknown": None,
+    }
+    given.bindings.update(
+        {name: expression(f"${name}", type=kind) for name, kind in kinds.items()}
+    )
+    taken: dict[str, list[ast.expr]] = {}
+    for name in fields:
+        own = percentage if name.endswith("percentage") else whole
+        taken[name] = []
+        for code, valid in {**own, **either}.items():
+            node = ast.parse(code, mode="eval").body
+            if valid:
+                taken[name].append(node)
+                continue
+            with pytest.raises(CompileError, match=f"{name} is a .*number"):
+                given.counts(given.translator, {name: node})
+    other = ast.parse("[]", mode="eval").body
+    for size in range(len(fields) + 1):
+        for names in itertools.combinations(fields, size):
+            for nodes in itertools.product(*(taken[name] for name in names)):
+                found = {"retry": other, **dict(zip(names, nodes, strict=True))}
+                assert given.counts(given.translator, found) == {
+                    fields[name]: given.translator.expr(node)
+                    for name, node in zip(names, nodes, strict=True)
+                }
+
+
+def test_a_state_is_located_at_each_statement_it_comes_from_where_that_is_kept():
+    source = "a = '日😀'; b = 2\nif a:\n    c = [\n        3,\n    ]"
+    first, second, branch = ast.parse(source).body
+    assert isinstance(branch, ast.If)
+    places = {
+        Origin(first): {"at": "1:1-1:9"},
+        Origin(second): {"at": "1:11-1:16"},
+        Origin(branch, header=True): {"at": "2:1-2:6"},
+        Origin(branch, "loop step", header=True): {
+            "at": "2:1-2:6",
+            "role": "loop step",
+        },
+        Origin(branch.body[0]): {"at": "3:5-5:6"},
+    }
+    kept = scope()
+    kept.locations = Locations(source, "日/app.py")
+    for size in range(1, 4):
+        for origins in itertools.product(places, repeat=size):
+            assert scope().located([*origins]) is None
+            line = kept.located([*origins])
+            assert line is not None and line.startswith(PREFIX) and "\n" not in line
+            assert json.loads(line.removeprefix(PREFIX)) == {
+                "file": "日/app.py",
+                "spans": [places[origin] for origin in dict.fromkeys(origins)],
+            }
