@@ -780,7 +780,14 @@ FUNCTION = "arn:aws:lambda:us-east-1:123456789012:function:charge"
 )
 def test_a_task_is_named_after_what_it_acts_on(resource, key, values):
     sdk = resource.replace(":::", ":::aws-sdk:")
-    for name in [resource, sdk, f"{resource}.waitForTaskToken"]:
+    names = [resource, sdk, f"{resource}.waitForTaskToken"]
+    for partition in ["aws", "aws-cn", "aws-us-gov", "aws-eusc", "aws-iso-b"]:
+        for name, value in itertools.product(names, values):
+            there, written = (
+                text.replace("arn:aws:", f"arn:{partition}:") for text in (name, value)
+            )
+            assert called_target(there, {key: written, "Other": 1}) == "charge"
+    for name in names:
         for value in values:
             assert called_target(name, {key: value, "Other": 1}) == "charge"
         for value in ["{% $f %}", "${Function}", 1, None, expression("$f")]:
