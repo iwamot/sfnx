@@ -87,6 +87,7 @@ from sfnx.compiler import (
     makes_states,
     marked,
     marking,
+    may_be_a_dict,
     miscaught,
     misread,
     module_reads,
@@ -419,6 +420,17 @@ def test_items_are_refused_only_where_no_value_of_their_type_is_run_over():
     assert item_type_of("inline_map", expression("$x", type=numbers), node) == of(
         NUMBER
     )
+
+
+def test_items_may_be_a_dict_unless_their_type_has_none():
+    assert may_be_a_dict(expression("$x"))
+    for one, other in itertools.product(
+        [of(ARRAY), of(OBJECT), of(STRING), of(NULL)], repeat=2
+    ):
+        kind = union(one, other)
+        assert may_be_a_dict(expression("$x", type=kind)) is (
+            of(OBJECT) in (one, other)
+        )
 
 
 def test_a_child_execution_reads_each_parameter_where_its_input_holds_it():

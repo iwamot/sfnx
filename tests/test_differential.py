@@ -8,12 +8,14 @@ States.ExceedToleratedFailureThreshold in Step Functions, so the CPython side
 raises that error for it too."""
 
 import contextlib
+import itertools
 import textwrap
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
+import pytest
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
@@ -1084,3 +1086,41 @@ def test_the_passes_read_the_time_between_the_same_calls_and_waits(data):
     assert after.error == before.error, shown
     assert same(before.output, after.output), shown
     assert after.events == before.events, shown
+
+
+BATCHED = (
+    HEADER.replace("input", "input{annotation}")
+    + """\
+    def total(batch, extra):
+        return [batch, extra]
+
+    return distributed_map(
+        total, {items}, args={{"extra": 1}}, batch={{"MaxItemsPerBatch": {size}}}
+    )
+"""
+)
+
+
+@pytest.mark.parametrize("annotation", ["", ": dict[str, dict]", ": dict[str, list]"])
+def test_a_batch_holds_the_items_python_gives_it(annotation):
+    """The values of a dict and the items of a list, whether or not the
+    compiler knows which of the two it is given."""
+    values: list[object] = [1, "a", None, [2], {"Key": "k", "Value": 3}]
+    for size, count in itertools.product([1, 2, 9], range(1, len(values) + 1)):
+        listed = values[:count]
+        keyed = {f"k{i}": v for i, v in enumerate(listed)}
+        possible = [
+            items
+            for items in [listed, keyed]
+            if not annotation or annotation == f": dict[str, {type(items).__name__}]"
+        ]
+        for items in possible:
+            for written in ["input['xs']", repr(items)]:
+                program = BATCHED.format(
+                    annotation=annotation, items=written, size=size
+                )
+                expected = in_cpython(program, {"xs": items})
+                ran = testing.run(
+                    definitions(program, "<program>", False)["main"], {"xs": items}
+                )
+                assert ("result", ran.output) == expected
