@@ -1,3 +1,3 @@
-from sfnx.cli import main
+from sfnx.cli import command
 
-raise SystemExit(main())
+raise SystemExit(command())

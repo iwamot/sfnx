@@ -6,9 +6,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from sfnx import testing
-from sfnx.testing import EXCEEDED, MAP_RUN, Call, Failure
+from sfnx.testing import Call, Failure
+from sfnx.testing_logic import EXCEEDED
 
-__all__ = ["EXCEEDED", "MAP_RUN", "Failure", "replaced", "run"]
+__all__ = ["EXCEEDED", "Failure", "replaced", "run"]
 
 REPLACED: ContextVar[Mapping[str, Callable[..., object]]] = ContextVar("replaced")
 

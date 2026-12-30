@@ -1,7 +1,7 @@
 # The agentic autocoding workflow of aws-samples/sample-stepfunctions-agentcore-coding-agent
 # (state-machine/coding-workflow.asl.yaml, MIT-0), written with sfnx: a direct
 # lookup, then an AgentCore harness for the terms it cannot code, then a write
-# back. tests/test_samples.py runs it and the sample with the same stand-in
+# back. tests/test_samples_e2e.py runs it and the sample with the same stand-in
 # Tasks and checks that they make the same calls and end the same way.
 import json
 import uuid

@@ -6,9 +6,6 @@ requires-python = ">=3.12"
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P1D"
 
-[options.exclude-newer-package]
-footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-
 [[package]]
 name = "botocore"
 version = "1.43.118"
@@ -150,15 +147,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bf/89/780e11f9588d9e7128a3f87788354c7946a9cbb1401ad38a48c4db9a4f07/execnet-2.1.2.tar.gz", hash = "sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd", size = 166622, upload-time = "2025-11-12T09:56:37.75Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ab/84/02fc1827e8cdded4aa65baef11296a9bbe595c474f0d6d758af082d849fd/execnet-2.1.2-py3-none-any.whl", hash = "sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec", size = 40708, upload-time = "2025-11-12T09:56:36.333Z" },
-]
-
-[[package]]
-name = "footfault"
-version = "0.19.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/43/e6/37066979a360aec98c34a83f667455f9707676aa8641b922c804ac96098f/footfault-0.19.2.tar.gz", hash = "sha256:f387abf29127681ef697bcc2eeb8f8948f58d19e1f459c1c4b2a3212be88f54e", size = 195488, upload-time = "2026-12-29T13:19:13.5Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/17/c720e97af8f00aa8793ca26dbe29fe99681d2dd6ac6b2bda8bd7220d8134/footfault-0.19.2-py3-none-any.whl", hash = "sha256:0f0b06b4176de1cc66eca62a1f17d3db44113f40d1b1675d6a57e782991eb6c9", size = 76892, upload-time = "2026-12-29T13:19:12.052Z" },
 ]
 
 [[package]]
@@ -383,7 +371,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "footfault" },
     { name = "hypothesis" },
     { name = "jsonata-python" },
     { name = "pip-licenses" },
@@ -401,7 +388,6 @@ provides-extras = ["testing"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "footfault", specifier = "==0.19.2" },
     { name = "hypothesis", specifier = "==6.179.0" },
     { name = "jsonata-python", specifier = "==0.7.2" },
     { name = "pip-licenses", specifier = "==6.0.2" },

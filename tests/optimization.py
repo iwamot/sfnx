@@ -21,7 +21,10 @@ from time import perf_counter
 
 import sfnx
 from sfnx import testing
-from sfnx.compiler import definitions
+from sfnx.compiler import (
+    definitions,
+)
+from sfnx.testing_checks_logic import every_state, expression
 from tests import corpus
 
 
@@ -113,7 +116,7 @@ def expression_lengths(template: object) -> list[int]:
         return [n for value in template.values() for n in expression_lengths(value)]
     if isinstance(template, list):
         return [n for value in template for n in expression_lengths(value)]
-    code = testing.expression(template)
+    code = expression(template)
     return [] if code is None else [len(code.strip())]
 
 
@@ -121,9 +124,7 @@ def footprint(machines: dict) -> dict:
     """Count all nested states; size is compact UTF-8 ASL, without outer names.
     The longest expression is an inspection aid, not a readability score."""
     states = [
-        state
-        for machine in machines.values()
-        for _, state in testing.every_state(machine)
+        state for machine in machines.values() for _, state in every_state(machine)
     ]
     lengths = []
     for state in states:

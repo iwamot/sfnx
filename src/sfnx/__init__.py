@@ -11,6 +11,8 @@ from datetime import datetime
 from typing import TypeVar, overload
 
 from sfnx import aws
+from sfnx.diagnostics import accepted
+from sfnx.runtime_logic import each, given, named, only_there, written_call
 
 try:
     from sfnx._version import __version__
@@ -63,7 +65,7 @@ def task(
     """A Task state calling resource, an integration ARN, with arguments. The
     value is the task result, a JSON object; an annotation on the assignment
     (a TypedDict class) declares its fields. It only runs in Step Functions."""
-    raise NotImplementedError(f"task({resource!r}) runs in Step Functions")
+    raise NotImplementedError(only_there(written_call("task", resource)))
 
 
 def activity(
@@ -78,7 +80,7 @@ def activity(
     """A Task state that waits for a worker of the activity resource, an
     activity ARN, to take input and send back the result, a JSON object. It
     only runs in Step Functions."""
-    raise NotImplementedError(f"activity({resource!r}) runs in Step Functions")
+    raise NotImplementedError(only_there(written_call("activity", resource)))
 
 
 def jsonata(expression: str, /, **values: object) -> V:
@@ -86,7 +88,7 @@ def jsonata(expression: str, /, **values: object) -> V:
     is bound to the variable of its name: jsonata("$pad($s, -5, '0')", s=code),
     and an annotation on the assignment declares the type of the result. It
     only runs in Step Functions."""
-    raise NotImplementedError(f"jsonata({expression!r}) runs in Step Functions")
+    raise NotImplementedError(only_there(written_call("jsonata", expression)))
 
 
 def parallel(
@@ -108,9 +110,8 @@ def inline_map(
 ) -> list:
     """A Map state in Inline mode: function runs for each item, and receives
     its index too if it takes two parameters. At run time items run in turn."""
-    if len(inspect.signature(function).parameters) == 2:
-        return [function(item, index) for index, item in enumerate(items)]
-    return [function(item) for item in items]
+    parameters = len(inspect.signature(function).parameters)
+    return [function(*arguments) for arguments in given(items, parameters)]
 
 
 @overload
@@ -175,17 +176,9 @@ def distributed_map(
     up to MaxItemsPerBatch items; MaxInputBytesPerBatch, source= and result=
     only work in Step Functions."""
     if items is None:
-        raise NotImplementedError("distributed_map(source=...) runs in Step Functions")
-    arguments = args or {}
-    values = list(items.values()) if isinstance(items, dict) else items
-    if batch is None:
-        return [function(item, **arguments) for item in values]
-    size = batch.get("MaxItemsPerBatch") or len(values) or 1
-    assert isinstance(size, int)
-    return [
-        function(values[start : start + size], **arguments)
-        for start in range(0, len(values), size)
-    ]
+        raise NotImplementedError(only_there("distributed_map(source=...)"))
+    keywords = named(args)
+    return [function(item, **keywords) for item in accepted(each(items, batch))]
 
 
 # The Context Object: context["Execution"]["Id"] reads $states.context.Execution.Id.

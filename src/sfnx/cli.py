@@ -3,12 +3,12 @@
 import argparse
 import contextlib
 import sys
-from collections.abc import Generator
 
-from sfnx import __version__, placeholders
-from sfnx.cli_logic import outputs
+from sfnx import __version__
+from sfnx.cli_logic import Asked, asked, failure, outputs, shown, unwritten
 from sfnx.compiler import definitions
-from sfnx.diagnostics import CompileError
+from sfnx.diagnostics import accepted
+from sfnx.placeholders_logic import placeholders
 from sfnx.source_service import read_source
 
 INSTRUCTIONS = """\
@@ -85,39 +85,27 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     root = parser()
     args = root.parse_args(argv)
-    if not args.command and not args.instructions:
-        root.print_help(sys.stderr)
-        return 2
     try:
-        if args.instructions:
-            with printing():
+        match asked(args.command, args.instructions):
+            case Asked.HELP:
+                root.print_help(sys.stderr)
+                return 2
+            case Asked.INSTRUCTIONS:
                 print(INSTRUCTIONS, flush=True)
-            return 0
-        if args.command == "placeholders":
-            used = placeholders.placeholders(
-                definitions(read_source(args.source), args.source, False)
-            )
-            render = placeholders.envsubst if args.envsubst else placeholders.table
-            with printing():
-                print(render(used), end="", flush=True)
-            return 0
-        found = definitions(
-            read_source(args.source), args.source, args.source_locations
-        )
-        return write(args.source, found, args.output)
-    except CompileError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except OSError as exc:
-        located = f"{exc.filename}: {exc.strerror}" if exc.filename else str(exc)
-        print(located, file=sys.stderr)
-        return 2
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+                return 0
+            case Asked.PLACEHOLDERS:
+                source = read_source(args.source)
+                used = placeholders(definitions(source, args.source, False))
+                print(shown(used, args.envsubst), end="", flush=True)
+                return 0
+            case Asked.COMPILE:
+                source = read_source(args.source)
+                found = definitions(source, args.source, args.source_locations)
+                return write(args.source, found, args.output)
     except Exception as exc:
-        print(f"Internal error: {exc}", file=sys.stderr)
-        return 3
+        message, code = failure(exc)
+        print(message, file=sys.stderr)
+        return code
 
 
 def write(
@@ -125,30 +113,24 @@ def write(
 ) -> int:
     """Write the definitions of a source, to the standard output where no
     output is given."""
-    for target, text in outputs(path, definitions, output):
+    for target, text in accepted(outputs(path, definitions, output)):
         if target is None:
-            with printing():
-                sys.stdout.buffer.write(text)
-                sys.stdout.flush()
+            sys.stdout.buffer.write(text)
+            sys.stdout.flush()
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 target.write_bytes(text)
             except OSError as exc:
-                # A write, unlike the opening before it, does not name the file.
-                exc.filename = exc.filename or str(target)
-                raise
+                raise unwritten(exc, target) from exc
     return 0
 
 
-@contextlib.contextmanager
-def printing() -> Generator[None]:
-    """Close the standard output where printing to it fails. What it could not
-    take would fail again as Python ends, which then ends with a code of its
-    own."""
-    try:
-        yield
-    except OSError:
-        with contextlib.suppress(OSError):
-            sys.stdout.close()
-        raise
+def command() -> int:
+    """The sfnx command. The standard output is closed at its end: what it
+    could not take would fail again as Python ends, which then ends with a code
+    of its own. There is none to close where the shell gives none."""
+    code = main()
+    with contextlib.suppress(OSError, AttributeError):
+        sys.stdout.close()
+    return code

@@ -17,11 +17,11 @@ ty check --error-on-warning
 # over generated programs run apart from it, as it would slow them down for
 # lines the unit tests reach already.
 if [[ -n "$CI" ]]; then
-  uv run pytest -n auto --dist worksteal --cov --cov-report=term --cov-report=xml --ignore=tests/test_differential.py
+  uv run pytest -n auto --dist worksteal --cov --cov-report=term --cov-report=xml --ignore=tests/test_differential_e2e.py
 else
-  uv run pytest -n auto --dist worksteal --cov --cov-report=term --ignore=tests/test_differential.py
+  uv run pytest -n auto --dist worksteal --cov --cov-report=term --ignore=tests/test_differential_e2e.py
 fi
-uv run pytest -n auto --dist worksteal tests/test_differential.py
+uv run pytest -n auto --dist worksteal tests/test_differential_e2e.py
 trap 'rm -rf dist' EXIT
 rm -rf dist
 uv build
