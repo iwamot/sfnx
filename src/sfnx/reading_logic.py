@@ -147,14 +147,17 @@ def without[T](values: Mapping[str, T], names: Collection[str]) -> dict[str, T]:
 
 
 def bound_reads(
-    value: Expr, values: Mapping[str, Expr], spellings: Mapping[str, str]
+    value: Expr | None, values: Mapping[str, Expr], spellings: Mapping[str, str]
 ) -> dict[str, Expr]:
     """The values read more than once in a value and longer than a binding,
     by their variables: bound to their names at the start of the value, as a
     hand-writer binds a long value, rather than written at each read. Only
     where the value reads each of them on every evaluation, so the binding
     evaluates nothing the value would not; where something before the first
-    read fails too, the cause names the bound one first (AD-FAILURE-ORDER)."""
+    read fails too, the cause names the bound one first (AD-FAILURE-ORDER).
+    None are where there is no value that reads them by name."""
+    if value is None:
+        return {}
     counts = {n: spelled_in(value.code, spelling(n, spellings)) for n in values}
     return {
         name: first
@@ -167,13 +170,15 @@ def bound_reads(
 
 def with_long_bound(
     whole: Expr,
-    partly: Expr,
+    partly: Expr | None,
     bound: Mapping[str, Expr],
     spellings: Mapping[str, str],
 ) -> Expr:
     """whole, a value with those it reads written at each read, or partly, the
     value that reads those of bound by their names, with them bound at its
-    start, where that is shorter."""
+    start, where there is such a value and it is shorter."""
+    if partly is None:
+        return whole
     bindings = {spelling(name, spellings): value for name, value in bound.items()}
     binding = bound_in(partly, bindings)
     return binding if shorter(binding, whole) else whole

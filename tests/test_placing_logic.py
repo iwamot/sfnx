@@ -24,6 +24,7 @@ from sfnx.placing_logic import (
     own_location,
     placed_state,
     reads_steadily,
+    return_takes,
     starts_its_pass,
     still_after,
     takes,
@@ -499,6 +500,24 @@ def test_ended_with(value, where, expected):
 )
 def test_fails_in_place(code, pending, expected):
     assert fails_in_place(code, pending, SPELLINGS) == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "pending", "expected"),
+    [
+        ("$n + 1", {"n": FAILING}, True),
+        ("1", {}, True),
+        ("1", {"n": FAILING}, Refusal("return_pending", Reject.DROPS_FAILURE)),
+        # A value that changes on evaluation keeps its state, and so does one
+        # that names the state it is read in.
+        ("$n", {"n": RANDOM}, False),
+        ("$n", {"n": NAME}, Refusal("holds_still", Reject.STATE_CONTEXT_CHANGES)),
+        ("$n", {"n": js("$eval($s)")}, False),
+        ("$n + $m", {"n": ONE, "m": INPUT}, True),
+    ],
+)
+def test_return_takes(code, pending, expected):
+    assert return_takes(code, pending, SPELLINGS) == expected
 
 
 @pytest.mark.parametrize(

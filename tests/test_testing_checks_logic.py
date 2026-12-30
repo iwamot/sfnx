@@ -107,6 +107,13 @@ def tree(code: str) -> object:
     return jsonata.Jsonata(code).ast
 
 
+# Nested deeper than Python goes, as it is in itself.
+CYCLE: list[object] = []
+CYCLE.append(CYCLE)
+# A number of more digits than Python writes.
+HUGE = 10**5000
+
+
 @pytest.mark.parametrize(
     ("found", "expected"),
     [
@@ -219,6 +226,7 @@ def test_unsupported(definition, expected):
         # A Pass gives its input in both, but is not told apart.
         ({"Type": "Pass"}, False),
         ({}, False),
+        ({"Type": "Fail", "Error": HUGE}, True),
     ],
 )
 def test_either_language(state, expected):
@@ -251,6 +259,29 @@ def test_either_language(state, expected):
             [
                 Unsupported(
                     "s: QueryLanguage None is not run by sfnx.testing, which runs"
+                    " JSONata only"
+                )
+            ],
+        ),
+        (
+            "s",
+            {},
+            [HUGE],
+            [
+                Unsupported(
+                    "s: the state is in a list, as the definition does not set"
+                    " QueryLanguage to JSONata; set it there or on the state, as"
+                    " sfnx.testing runs JSONata only"
+                )
+            ],
+        ),
+        (
+            "s",
+            {"QueryLanguage": HUGE},
+            "JSONata",
+            [
+                Unsupported(
+                    "s: QueryLanguage a int is not run by sfnx.testing, which runs"
                     " JSONata only"
                 )
             ],
@@ -513,6 +544,11 @@ def test_state_not_run_of_what_is_run(state, language, expected):
                 Unsupported("s.ItemProcessor: Extra is not run by sfnx.testing"),
                 Unsupported("a: ResultPath is not run by sfnx.testing"),
             ],
+        ),
+        (
+            {"Type": HUGE},
+            "JSONata",
+            [Unsupported("s: the state type a int is not run by sfnx.testing")],
         ),
     ],
 )
@@ -838,6 +874,14 @@ def test_rejected_gives_the_expressions_to_parse(definition, expected):
                 InvalidDefinition("n: another state has this name"),
             ],
         ),
+        (
+            machine(
+                "m",
+                m=mapping(machine("a", a=DONE), Label=HUGE),
+                n=mapping(machine("b", b=DONE), Label=HUGE),
+            ),
+            [InvalidDefinition("n: another Map has the Label a int")],
+        ),
     ],
 )
 def test_invalid_whole(definition, expected):
@@ -1118,6 +1162,15 @@ def test_invalid_gives_the_expressions_to_parse(machine, outer, expected):
         # States that only each other or themselves go to are not reported.
         ("a", {"a": PASS, "b": pass_to("c"), "c": pass_to("b")}, []),
         ("a", {"a": PASS, "z": pass_to("z")}, []),
+        (
+            [HUGE],
+            {"a": {"Next": HUGE}},
+            [
+                InvalidDefinition("StartAt: there is no state a list"),
+                InvalidDefinition("a: there is no state a int to go to"),
+                InvalidDefinition("a: no state goes to it"),
+            ],
+        ),
     ],
 )
 def test_misled(start, states, expected):
@@ -1443,10 +1496,14 @@ def test_expression(template, expected):
             ],
         ),
         ([], []),
+        (
+            CYCLE,
+            [Unsupported("s.Output: it is nested too deep for sfnx.testing")],
+        ),
     ],
 )
 def test_expressions_in(template, expected):
-    assert expressions_in("s.Output", template, ANY) == expected
+    assert repr(expressions_in("s.Output", template, ANY)) == repr(expected)
 
 
 @pytest.mark.parametrize(

@@ -164,7 +164,6 @@ from sfnx.placing_logic import (
     described,
     ended_with,
     ends_with,
-    fails_in_place,
     fields_assigning,
     folded_in,
     in_result,
@@ -174,6 +173,7 @@ from sfnx.placing_logic import (
     origins_from,
     placed_state,
     reads_steadily,
+    return_takes,
     starts_its_pass,
     still_after,
     takes_pending,
@@ -204,7 +204,6 @@ from sfnx.raises_logic import (
 from sfnx.reading_logic import (
     all_held,
     all_replaced_by,
-    any_changes,
     assigned_expressions,
     bound_inside,
     bound_reads,
@@ -225,7 +224,6 @@ from sfnx.reading_logic import (
     reads_once,
     replaced_by,
     starts_over,
-    still,
     to_read,
     touches,
     typed_as,
@@ -1174,10 +1172,9 @@ class Scope:
             return self.read_result(overlaid(result.values, placed), node)
 
         whole = reading(values)
-        plain = reading({})
-        if whole is None or plain is None:
-            return whole
-        return self.binding_long(whole, plain, values, reading)
+        if whole is None:
+            return None
+        return self.binding_long(whole, reading({}), values, reading)
 
     def read_in_catchers(self, node: ast.expr, reads: list[str]) -> Expr | None:
         """A value as the Assign of the catchers that lead to the except clause
@@ -1192,21 +1189,19 @@ class Scope:
     def binding_long(
         self,
         whole: Expr,
-        plain: Expr,
+        plain: Expr | None,
         values: Mapping[str, Expr],
         reading: Callable[[Mapping[str, Expr]], Expr | None],
     ) -> Expr:
         """whole, a value with those it reads written at each read, or that
         with the long ones bound at its start where it is shorter so. plain
         reads each by its name, and reading gives the value with some of them
-        written at each read, None where it cannot."""
+        written at each read; either is None where the value cannot be read so."""
         bound = bound_reads(plain, values, self.spellings)
         if not bound:
             return whole
         placed = without(values, bound)
         partly = reading(placed) if placed else plain
-        if partly is None:
-            return whole
         return with_long_bound(whole, partly, bound, self.spellings)
 
     def read_pending(
@@ -1335,12 +1330,7 @@ class Scope:
             return False
         pending = self.pending.values
         code = self.read_with({}, value_node).code
-        if not permitted(fails_in_place(code, pending, self.spellings)):
-            return False
-        values = list(pending.values())
-        if any_changes(values):
-            return False
-        if not permitted(still(values, hands_on=True)):
+        if not permitted(return_takes(code, pending, self.spellings)):
             return False
         value = self.read_as(value_node, pending)
         if self.read_by_name(value_node, pending):

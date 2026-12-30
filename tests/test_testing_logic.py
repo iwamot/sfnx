@@ -74,6 +74,8 @@ CALL = Call("t", LAMBDA, {"FunctionName": "f"})
 UPPERCASE = jsonata.Jsonata("$uppercase").evaluate(None)
 CYCLE: list[object] = []
 CYCLE.append(CYCLE)
+# A number of more digits than Python writes.
+HUGE = 10**5000
 # The Context Object with the placeholders docs/testing.md lists.
 EXECUTION = {
     "Id": "arn:aws:states:us-east-1:123456789012:execution:machine:execution",
@@ -133,6 +135,8 @@ def test_functions_given(functions, expected):
             None,
             "Execution(states=(), calls=(), error='', cause=None)",
         ),
+        # What Python does not write is told by its type.
+        ((), (), [HUGE], None, None, "Execution(states=(), calls=(), output=a list)"),
     ],
 )
 def test_execution_text(states, calls, output, error, cause, expected):
@@ -216,6 +220,12 @@ def test_shown(value, expected):
             "[{'a': $f}]",
             [{"a": UPPERCASE}],
             Failure(QUERY, "[{'a': $f}] returned an unsupported result type"),
+        ),
+        # Nested deeper than Python goes.
+        (
+            "$x",
+            CYCLE,
+            Failure(QUERY, "$x: maximum recursion depth exceeded"),
         ),
     ],
 )
@@ -590,6 +600,7 @@ def test_failed_with(texts, expected):
         ("true", Failure(QUERY, "'true' is not a boolean")),
         ([True], Failure(QUERY, "[True] is not a boolean")),
         ({}, Failure(QUERY, "{} is not a boolean")),
+        ([HUGE], Failure(QUERY, "a list is not a boolean")),
     ],
 )
 def test_condition(given, expected):
@@ -1342,6 +1353,19 @@ def test_formatted(results, transformation, expected):
         ("map", {"Prefix": "p"}, KeyError("Bucket")),
         ("map", {"Bucket": "b"}, KeyError("Prefix")),
         ("map", None, KeyError("Bucket")),
+        # Python writes no number of so many digits.
+        (
+            [HUGE],
+            {"Bucket": "b", "Prefix": HUGE},
+            {
+                "MapRunArn": "arn:aws:states:us-east-1:123456789012:mapRun:machine/"
+                "a list:run",
+                "ResultWriterDetails": {
+                    "Bucket": "b",
+                    "Key": "a int/run/manifest.json",
+                },
+            },
+        ),
     ],
 )
 def test_written(label, arguments, expected):

@@ -36,6 +36,7 @@ from sfnx.translate_logic import (
     Compared,
     Runs,
     addition,
+    argument_read,
     arguments_past,
     arithmetic,
     arithmetic_symbol,
@@ -209,6 +210,8 @@ def sliced(code: str) -> ast.expr:
 
 PASSED: dict[str, ast.expr] = {"xs": node("xs[1:]"), "n": node("xs")}
 
+ARGUMENT = ast.Name("a")
+
 
 @pytest.mark.parametrize(
     ("expression", "runs", "expected"),
@@ -282,6 +285,20 @@ def test_parts_of(expression, runs, expected):
 )
 def test_bound_names(names, bindings, hidden, expected):
     assert bound_names(names, bindings, hidden) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "bindings", "arguments", "expected"),
+    [
+        ("x", {}, {"x": ARGUMENT}, ARGUMENT),
+        # A variable hides the argument of its name.
+        ("x", {"x": N}, {"x": ARGUMENT}, None),
+        ("y", {"x": N}, {"x": ARGUMENT}, None),
+        ("x", {}, {}, None),
+    ],
+)
+def test_argument_read(name, bindings, arguments, expected):
+    assert argument_read(name, bindings, arguments) is expected
 
 
 @pytest.mark.parametrize(

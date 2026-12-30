@@ -44,12 +44,14 @@ from sfnx.testing_jsonata_logic import (
     order_of,
     parsed,
     partitioned,
+    repr_of,
     rounded,
     seed_of,
     seeded_number,
     sortable,
     string_of,
     text_argument,
+    text_of,
     timezone_of,
     uncast,
     url_component,
@@ -79,6 +81,13 @@ def refused(position: int, name: str) -> str:
     )
 
 
+# Nested deeper than Python goes, as it is in itself.
+CYCLE: list[object] = []
+CYCLE.append(CYCLE)
+# A number of more digits than Python writes.
+HUGE = 10**5000
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -99,6 +108,36 @@ def test_is_number(value, expected):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
+        (None, "None"),
+        ("a'", '"a\'"'),
+        ([1, "é"], "[1, 'é']"),
+        ([HUGE], "a list"),
+        ({"a": [HUGE]}, "a dict"),
+        (CYCLE, "[[...]]"),
+    ],
+)
+def test_repr_of(value, expected):
+    assert repr_of(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("a'", "a'"),
+        ("", ""),
+        (None, "None"),
+        (["a"], "['a']"),
+        (1.5, "1.5"),
+        ([HUGE], "a list"),
+    ],
+)
+def test_text_of(value, expected):
+    assert text_of(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
         (None, True),
         (False, True),
         (0, True),
@@ -112,6 +151,8 @@ def test_is_number(value, expected):
         ({"a": {"b": UPPERCASE}}, False),
         (b"a", False),
         ((1,), False),
+        (CYCLE, False),
+        ({"a": CYCLE}, False),
     ],
 )
 def test_is_json(value, expected):
@@ -127,10 +168,11 @@ def test_is_json(value, expected):
         ([], []),
         ([None, [1, {"k": [None]}]], [NULL, [1, {"k": [NULL]}]]),
         ({"a": {"b": None}, "": False}, {"a": {"b": NULL}, "": False}),
+        (CYCLE, RecursionError("maximum recursion depth exceeded")),
     ],
 )
 def test_nulls(data, expected):
-    assert nulls(data) == expected
+    assert repr(nulls(data)) == repr(expected)
 
 
 @pytest.mark.parametrize(
@@ -144,10 +186,11 @@ def test_nulls(data, expected):
         ),
         # $states is the run's, whatever is assigned.
         ({"states": 1}, {"input": 2}, {"states": {"input": 2}}),
+        ({"x": CYCLE}, 1, RecursionError("maximum recursion depth exceeded")),
     ],
 )
 def test_bindings(variables, states, expected):
-    assert bindings(variables, states) == expected
+    assert repr(bindings(variables, states)) == repr(expected)
 
 
 @pytest.mark.parametrize(
@@ -338,6 +381,7 @@ def test_null_refused(name, null_fails, args, context, expected):
         ("Given ", 'é"', 'JSonataException Given "é\\""'),
         ("Given ", "", 'JSonataException Given ""'),
         ("Given ", INFINITE, "cannot convert float infinity to integer"),
+        ("Given ", CYCLE, "maximum recursion depth exceeded"),
     ],
 )
 def test_uncast(message, value, expected):
@@ -871,6 +915,8 @@ def test_string_of(args, expected):
         ),
         ((INFINITE,), "cannot convert float infinity to integer"),
         (([NOT_A_NUMBER],), "cannot convert float NaN to integer"),
+        ((CYCLE,), "maximum recursion depth exceeded"),
+        (({"a": CYCLE}, True), "maximum recursion depth exceeded"),
     ],
 )
 def test_string_of_what_fails(args, expected):
@@ -918,6 +964,7 @@ def test_json_text(value, depth, expected):
             0,
             "ValueError('cannot convert float NaN to integer')",
         ),
+        (CYCLE, None, "RecursionError('maximum recursion depth exceeded')"),
     ],
 )
 def test_json_text_of_what_is_no_number_of_json(value, depth, expected):
@@ -1190,6 +1237,13 @@ def test_digest(args, expected):
             (
                 "'utf-8' codec can't encode character '\\ud83e' in position 0:"
                 " surrogates not allowed"
+            ),
+        ),
+        (
+            ("a", HUGE),
+            (
+                "JSonataException D3137: Hash algorithm 'a int' must be one of"
+                " SHA-1, SHA-384, SHA-256, SHA-512, MD5"
             ),
         ),
     ],

@@ -28,12 +28,14 @@ from sfnx.comprehension_logic import (
     quantified,
     quantified_argument,
     starred_element,
+    told_by_iterable,
     unpacked,
     unpacked_entry,
     unpacking,
     value_type,
     variable_of,
 )
+from sfnx.diagnostics_logic import CompileError
 from sfnx.expressions_logic import COMPARE, CONDITIONAL, Expr
 from sfnx.jsontypes_logic import ARRAY, NUMBER, OBJECT, STRING, Type, of
 from sfnx.translate_logic import Around
@@ -80,6 +82,8 @@ KEY = node("k")
 NODE = node("x")
 NAMES = (ast.Name("k"), ast.Name("v"))
 
+PROBLEM = CompileError("a comprehension binds one variable", ast.Pass())
+
 
 @pytest.mark.parametrize(
     ("iterable", "expected"),
@@ -113,6 +117,19 @@ def test_unpacked(iterable, expected):
 )
 def test_unpacking(iterable, expected):
     assert unpacking(iterable) is expected
+
+
+@pytest.mark.parametrize(
+    ("name", "iterable", "expected"),
+    [
+        (PROBLEM, node("enumerate(xs)"), True),
+        (PROBLEM, node("zip(a, b)"), True),
+        (PROBLEM, node("xs"), False),
+        ("x", node("enumerate(xs)"), False),
+    ],
+)
+def test_told_by_iterable(name, iterable, expected):
+    assert told_by_iterable(name, iterable) is expected
 
 
 @pytest.mark.parametrize(

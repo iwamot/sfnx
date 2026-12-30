@@ -267,8 +267,8 @@ def evaluate(code: str, variables: Mapping[str, object], states: object) -> obje
     for name, function in REPLACED.get({}).items():
         expression.register_lambda(name, function)
     try:
-        result = expression.evaluate(None, bindings(variables, states))
-    except jsonata.JException as exc:
+        result = expression.evaluate(None, given(bindings(variables, states)))
+    except (jsonata.JException, RecursionError) as exc:
         raise query_failure(str(exc)) from exc
     return given(result_of(code, result))
 
