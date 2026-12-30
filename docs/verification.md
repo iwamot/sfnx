@@ -6,8 +6,8 @@ What the tests guarantee, and how to check the generated definitions against Ste
 
 | Check | What it compares | Runs |
 |---|---|---|
-| `tests/test_differential.py` | random programs in CPython and, compiled, in `sfnx.testing`; the definition before and after the passes; and how often each makes a call that gives another value, which the definition makes no more often than CPython | every `validate.sh` |
-| `tests/test_corpus.py` | the fixed cases of `tests/corpus.py` in the interpreter, with `$random` fixed and counted, and in CPython where the case claims agreement | every `validate.sh` |
+| `tests/test_differential_e2e.py` | random programs in CPython and, compiled, in `sfnx.testing`; the definition before and after the passes; and how often each makes a call that gives another value, which the definition makes no more often than CPython | every `validate.sh` |
+| `tests/test_corpus_e2e.py` | the fixed cases of `tests/corpus.py` in the interpreter, with `$random` fixed and counted, and in CPython where the case claims agreement | every `validate.sh` |
 | `tests/aws_corpus.py` | the same fixed cases in Step Functions | on request, with AWS credentials |
 
 The first two need no credentials and pass or fail on their own. They show that the compiler and the interpreter agree with Python where a test or a case compares them, not that Step Functions does: the interpreter, `sfnx.testing`, is jsonata-python plus the behaviors `docs/design.md` records as measured. The third runs the definitions where they will run, and is the check to repeat when the translator changes what an expression means, or when a new Step Functions behavior is measured.
@@ -39,7 +39,8 @@ Where docs/language.md gives a spelling Python's result, CPython is the referenc
 - **Rests on**:
   - `test_cpython_and_the_compiled_definition_agree` (every run): 200 random programs, which keep to spellings and values whose meaning is Python's, give CPython's result or error when compiled and run in `sfnx.testing`.
   - The corpus cases (every run, and on request in Step Functions): truth, numbers, `join`, missing keys and null, encoded text and the other categories of [the corpus](#the-corpus). A case that claims `python` gives CPython's result too; one that does not records the result docs/language.md describes where CPython gives another.
-  - Tests of the functions that write JSONata, other than the methods that translate a statement or an expression (every run), which evaluate what each writes and compare the value with Python's.
+  - `tests/test_translate_e2e.py` (every run): programs with the operators, functions and methods the random programs leave out, such as `/`, `**`, slices, `sorted`, the string methods, format specs, datetimes and hashes, give the values CPython gives, written by hand. `tests/test_regex_e2e.py` (every run) does so for the regular expressions measured in Step Functions.
+  - `tests/test_compiler_e2e.py` (every run): programs compiled with the `sfnx` command, whose functions, comprehensions, loops and `except` clauses read and assign the same names in turn, give the values CPython gives, written by hand.
   - 80 random programs run 240 times in Step Functions against CPython (recorded; [Programs as a whole](design.md#programs-as-a-whole)).
 - **Limits**:
   - The random programs hold whole numbers without `/` and `**`, ASCII strings, and inputs that have every key with its declared type. Missing keys, `null`, other types, fractions and text outside ASCII are covered by the corpus, at the edges it picks, and `jsonata()` by the examples that write it, not by random programs.
@@ -112,10 +113,10 @@ A case is a program body, an input, what it must give and why. It also says whic
 - **`python`**: CPython gives the same value. A case where Python raises a different error, or where the result changes on every evaluation, does not claim it.
 - **`random` and `calls`**: what `$random` returns locally, in order, and how many times it is called. A call past the end of the values fails the run, so a definition that evaluates an expression twice is caught, and so is one that evaluates it when it should not.
 - **`on_aws`**: for a result that changes on every evaluation, the condition the result must satisfy in Step Functions, in place of the value. The number of calls is not measured there; a value in range is not evidence of a single evaluation, and the results file says `unmeasured`.
-- **`backs`**: for a case that runs a Step Functions behavior the compiler relies on, a phrase of [design.md](design.md) that states it. The paragraph names the case after the phrase, in parentheses after `corpus:`, and `test_corpus.py` checks both ways.
+- **`backs`**: for a case that runs a Step Functions behavior the compiler relies on, a phrase of [design.md](design.md) that states it. The paragraph names the case after the phrase, in parentheses after `corpus:`, and `test_corpus_e2e.py` checks both ways.
 - **`states`**: the types of the top-level states, where the case runs that behavior only while the compiler writes those states, such as a `return` in the `Output` of a Parallel. A change of the compiler that writes others fails the test, so the case is rewritten rather than left testing something else.
 
-The categories are truth of a value, numbers, `join`, `**`, lists of none, one and several items, dicts from a comprehension, `any` and `all`, missing keys and null, encoded text, times written with a picture string, volatile expressions, Catch on a Parallel and an inline Map with the statements the compiler folds into them, retries of an inline Map, and Choices that take in the rules of others. Add a case by appending to `CASES`; its id must be new and at most 59 characters, to fit the name of a state machine, and `test_corpus.py` runs it locally at once.
+The categories are truth of a value, numbers, `join`, `**`, lists of none, one and several items, dicts from a comprehension, `any` and `all`, missing keys and null, encoded text, times written with a picture string, volatile expressions, Catch on a Parallel and an inline Map with the statements the compiler folds into them, retries of an inline Map, and Choices that take in the rules of others. Add a case by appending to `CASES`; its id must be new and at most 59 characters, to fit the name of a state machine, and `test_corpus_e2e.py` runs it locally at once.
 
 ## Running on AWS
 

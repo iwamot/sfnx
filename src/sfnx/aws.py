@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from functools import cache
 from typing import TypeVar
 
+from sfnx.runtime_logic import dotted, only_there, private
+
 # A result has the type its annotation declares, as task()'s does.
 R = TypeVar("R", bound=Mapping[str, object])
 
@@ -26,7 +28,7 @@ class Errors:
         self._service = service
 
     def __getattr__(self, name: str) -> type[Exception]:
-        if name.startswith("_"):
+        if private(name):
             raise AttributeError(name)
         return error(self._service, name)
 
@@ -40,20 +42,20 @@ class Operation:
         self._name = name
 
     def __call__(self, **arguments: object) -> R:
-        raise NotImplementedError(f"aws.{self._name}() runs in Step Functions")
+        raise NotImplementedError(only_there(f"aws.{self._name}()"))
 
 
 class Service:
     """A service's operations, in snake_case, and its errors."""
 
     def __init__(self, kind: str, name: str) -> None:
-        self._name = f"{kind}.{name}"
+        self._name = dotted(kind, name)
         self.errors = Errors(name)
 
     def __getattr__(self, operation: str) -> Operation:
-        if operation.startswith("_"):
+        if private(operation):
             raise AttributeError(operation)
-        return Operation(f"{self._name}.{operation}")
+        return Operation(dotted(self._name, operation))
 
 
 class Services:
@@ -65,7 +67,7 @@ class Services:
         self._kind = kind
 
     def __getattr__(self, name: str) -> Service:
-        if name.startswith("_"):
+        if private(name):
             raise AttributeError(name)
         return Service(self._kind, name)
 

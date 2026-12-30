@@ -10,7 +10,7 @@ the same definitions in Step Functions on request, where a volatile result is
 judged by a named condition instead of a value, and the number of calls is
 not measured.
 
-The random programs of tests/test_differential.py keep to what CPython and ASL
+The random programs of tests/test_differential_e2e.py keep to what CPython and ASL
 mean the same way; this corpus holds the edges, written by hand."""
 
 import json
@@ -18,7 +18,9 @@ import textwrap
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
-from sfnx.compiler import definitions
+from sfnx.compiler import (
+    definitions,
+)
 from tests import asl
 
 HEADER = """\
