@@ -256,6 +256,7 @@ def test_without(names, expected):
         (js("$n + $n"), {"n": M}, {}),
         (js("$x ? $n + $n : 1"), {"n": LONG}, {}),
         (js("$x"), {"n": LONG}, {}),
+        (None, {"n": LONG}, {}),
     ],
 )
 def test_bound_reads(value, values, expected):
@@ -276,6 +277,7 @@ def test_bound_reads(value, values, expected):
             ),
         ),
         (js("$m + $m"), js("$n_2 + $n_2", "_n"), {"_n": M}, js("$m + $m")),
+        (js("$m + $m"), None, {"_n": LONG}, js("$m + $m")),
     ],
 )
 def test_with_long_bound(whole, partly, bound, expected):

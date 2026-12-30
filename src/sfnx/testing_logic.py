@@ -15,7 +15,7 @@ from fractions import Fraction
 
 from jsonata.utils import Utils
 
-from sfnx.testing_jsonata_logic import is_json, is_number
+from sfnx.testing_jsonata_logic import is_json, is_number, repr_of, text_of
 
 EXCEEDED = "The specified tolerated failure threshold was exceeded"
 MAP_RUN = "arn:aws:states:us-east-1:123456789012:mapRun:machine"
@@ -123,9 +123,11 @@ def execution_text(
 ) -> str:
     """An execution as its repr writes it."""
     ending = (
-        f"output={output!r}" if error is None else f"error={error!r}, cause={cause!r}"
+        f"output={repr_of(output)}"
+        if error is None
+        else f"error={error!r}, cause={cause!r}"
     )
-    return f"Execution(states={states!r}, calls={calls!r}, {ending})"
+    return f"Execution(states={states!r}, calls={repr_of(calls)}, {ending})"
 
 
 def error_of(failure: Failure | None) -> tuple[str | None, str | None]:
@@ -154,10 +156,14 @@ def shown(value: object) -> str:
 
 def result_of(code: str, result: object) -> object:
     """What an expression gives, or its Failure: nothing defined, or a
-    function, anywhere in the result, fails the field (measured)."""
+    function, anywhere in the result, fails the field (measured), as does what
+    is nested deeper than Python goes."""
     if result is None:
         return query_failure(f"{code} is undefined")
-    value = Utils.convert_nulls(result)
+    try:
+        value = Utils.convert_nulls(result)
+    except RecursionError as exc:
+        return query_failure(f"{code}: {exc}")
     if not is_json(value):
         return query_failure(f"{code} returned an unsupported result type")
     return value
@@ -304,7 +310,7 @@ def failed_with(texts: Mapping[str, str]) -> Failure:
 def condition(given: object) -> bool | Failure:
     """What the Condition of a Choice rule says."""
     if not isinstance(given, bool):
-        return query_failure(f"{given!r} is not a boolean")
+        return query_failure(f"{repr_of(given)} is not a boolean")
     return given
 
 
@@ -607,9 +613,9 @@ def written(label: object, arguments: object) -> dict[str, object] | KeyError:
         if key not in named:
             return KeyError(key)
     return {
-        "MapRunArn": f"{MAP_RUN}/{label}:run",
+        "MapRunArn": f"{MAP_RUN}/{text_of(label)}:run",
         "ResultWriterDetails": {
             "Bucket": named["Bucket"],
-            "Key": f"{named['Prefix']}/run/manifest.json",
+            "Key": f"{text_of(named['Prefix'])}/run/manifest.json",
         },
     }

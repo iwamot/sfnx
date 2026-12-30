@@ -17,7 +17,7 @@ from sfnx.pending_logic import (
     right_after,
     spelled_values,
 )
-from sfnx.reading_logic import still
+from sfnx.reading_logic import any_changes, still
 from sfnx.states_logic import (
     NAMED,
     State,
@@ -286,6 +286,19 @@ def fails_in_place(
     the return as it reads each by its name."""
     reason = failure_kept(code, spelled_values(pending, spellings))
     return True if reason is None else Refusal("return_pending", reason)
+
+
+def return_takes(
+    code: str, pending: Mapping[str, Expr], spellings: Mapping[str, str]
+) -> bool | Refusal:
+    """Whether a return may read the pending values as their expressions, in the
+    place of the assignments: they fail where Python's would, as fails_in_place
+    says, none changes on evaluation, and each reads the same there."""
+    placed = fails_in_place(code, pending, spellings)
+    if placed is not True:
+        return placed
+    values = list(pending.values())
+    return not any_changes(values) and still(values, hands_on=True)
 
 
 def reads_steadily(read: Expr, pending: Mapping[str, Expr]) -> bool:

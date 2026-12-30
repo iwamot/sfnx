@@ -58,29 +58,63 @@ def is_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def repr_of(value: object) -> str:
+    """A value as Python writes it, or its type where Python does not write it,
+    as a number of more digits than it writes."""
+    try:
+        return repr(value)
+    except (ValueError, RecursionError):
+        return f"a {type(value).__name__}"
+
+
+def text_of(value: object) -> str:
+    """A value as a message names it: text as it is, and any other as
+    repr_of says."""
+    return value if isinstance(value, str) else repr_of(value)
+
+
 def is_json(value: object) -> bool:
-    """Whether a value is JSON: what a field can hold."""
-    if isinstance(value, dict):
-        return all(is_json(v) for v in value.values())
-    if isinstance(value, list):
-        return all(is_json(v) for v in value)
+    """Whether a value is JSON: what a field can hold. One nested deeper than
+    Python goes is none."""
+    try:
+        if isinstance(value, dict):
+            return all(is_json(v) for v in value.values())
+        if isinstance(value, list):
+            return all(is_json(v) for v in value)
+    except RecursionError:
+        return False
     return value is None or isinstance(value, (str, int, float, bool))
 
 
 def nulls(data: object) -> object:
-    """A value as jsonata-python takes it, which reads None as undefined."""
-    if data is None:
-        return Utils.NULL_VALUE
-    if isinstance(data, dict):
-        return {k: nulls(v) for k, v in data.items()}
-    if isinstance(data, list):
-        return [nulls(v) for v in data]
-    return data
+    """A value as jsonata-python takes it, which reads None as undefined, or
+    the RecursionError of one nested deeper than Python goes."""
+
+    def replaced(value: object) -> object:
+        if value is None:
+            return Utils.NULL_VALUE
+        if isinstance(value, dict):
+            return {k: replaced(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [replaced(v) for v in value]
+        return value
+
+    try:
+        return replaced(data)
+    except RecursionError as exc:
+        return exc
 
 
-def bindings(variables: Mapping[str, object], states: object) -> dict[str, object]:
-    """The variables an expression reads, $states among them."""
-    return {k: nulls(v) for k, v in {**variables, "states": states}.items()}
+def bindings(
+    variables: Mapping[str, object], states: object
+) -> dict[str, object] | RecursionError:
+    """The variables an expression reads, $states among them, or the
+    RecursionError of nulls for one of them."""
+    found = {k: nulls(v) for k, v in {**variables, "states": states}.items()}
+    for value in found.values():
+        if isinstance(value, RecursionError):
+            return value
+    return found
 
 
 # jsonata-python passes an undefined argument as None, JSON null as its null
@@ -469,34 +503,36 @@ JSON_ESCAPES = {
 }
 
 
-def json_text(value: object, depth: int | None) -> str | OverflowError | ValueError:
+def json_text(value: object, depth: int | None) -> str | Problem:
     """A value as Step Functions writes it in $string: without spaces, or,
     with a depth, each member on a line indented two spaces for each level it
-    is nested. A function, as JSONata writes one, is an empty string."""
-    if value is Utils.NULL_VALUE:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return number_text(value)
-    if isinstance(value, str):
-        return '"' + "".join(JSON_ESCAPES.get(c, c) for c in value) + '"'
-    inner = None if depth is None else depth + 1
-    if isinstance(value, dict):
-        colon = ":" if depth is None else ": "
-        members = [
-            joined([json_text(k, None), json_text(v, inner)], colon)
-            for k, v in value.items()
-        ]
-        return enclosed("{", members, "}", depth)
-    if isinstance(value, list):
-        return enclosed("[", [json_text(item, inner) for item in value], "]", depth)
+    is nested. A function, as JSONata writes one, is an empty string. One
+    nested deeper than Python goes gives its RecursionError."""
+    try:
+        if value is Utils.NULL_VALUE:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return number_text(value)
+        if isinstance(value, str):
+            return '"' + "".join(JSON_ESCAPES.get(c, c) for c in value) + '"'
+        inner = None if depth is None else depth + 1
+        if isinstance(value, dict):
+            colon = ":" if depth is None else ": "
+            members = [
+                joined([json_text(k, None), json_text(v, inner)], colon)
+                for k, v in value.items()
+            ]
+            return enclosed("{", members, "}", depth)
+        if isinstance(value, list):
+            return enclosed("[", [json_text(item, inner) for item in value], "]", depth)
+    except RecursionError as exc:
+        return exc
     return '""'
 
 
-def joined(
-    parts: Sequence[str | OverflowError | ValueError], between: str
-) -> str | OverflowError | ValueError:
+def joined(parts: Sequence[str | Problem], between: str) -> str | Problem:
     """The texts in one, or the first problem in the place of a text."""
     for part in parts:
         if not isinstance(part, str):
@@ -506,10 +542,10 @@ def joined(
 
 def enclosed(
     start: str,
-    members: Sequence[str | OverflowError | ValueError],
+    members: Sequence[str | Problem],
     end: str,
     depth: int | None,
-) -> str | OverflowError | ValueError:
+) -> str | Problem:
     """The members of an object or an array between its brackets, on lines of
     their own where depth says how deep it is nested."""
     apart = depth is not None and bool(members)
@@ -620,7 +656,7 @@ def digest(args: Sequence[object]) -> str | None | Problem:
     algorithm = args[1]
     name = ALGORITHMS.get(algorithm) if isinstance(algorithm, str) else None
     if name is None:
-        shown = "null" if algorithm is None else algorithm
+        shown = "null" if algorithm is None else text_of(algorithm)
         return jsonata.JException(
             f"D3137: Hash algorithm '{shown}' must be one of"
             " SHA-1, SHA-384, SHA-256, SHA-512, MD5"

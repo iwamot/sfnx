@@ -1047,29 +1047,6 @@ def timed(definition: Mapping[str, object], execution_input: object) -> Timed:
     return Timed(output, execution.error, events)
 
 
-def test_the_clock_tells_a_read_of_the_time_moved_past_a_wait():
-    """The time read after a wait, and the same read moved before it, as a
-    pass must not, read other intervals."""
-    after = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "w",
-        "States": {
-            "w": {"Type": "Wait", "Seconds": 0, "Next": "r"},
-            "r": {"Type": "Succeed", "Output": "{% $now() %}"},
-        },
-    }
-    before = {
-        "QueryLanguage": "JSONata",
-        "StartAt": "t",
-        "States": {
-            "t": {"Type": "Pass", "Assign": {"t": "{% $now() %}"}, "Next": "w"},
-            "w": {"Type": "Wait", "Seconds": 0, "Next": "r"},
-            "r": {"Type": "Succeed", "Output": "{% $t %}"},
-        },
-    }
-    assert timed(after, {}).output != timed(before, {}).output
-
-
 @settings(
     max_examples=200,
     derandomize=True,

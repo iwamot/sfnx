@@ -56,6 +56,13 @@ def unpacking(node: ast.expr) -> bool:
     return unpacked(node) in UNPACKING
 
 
+def told_by_iterable(name: str | CompileError, iterable: ast.expr) -> bool:
+    """Whether what is wrong with the variable of a comprehension, where name is
+    no name, is told by its iterable: the advice of enumerate() or zip() says
+    what to count with, where the rule does not."""
+    return isinstance(name, CompileError) and unpacking(iterable)
+
+
 def unpacked(node: ast.expr) -> str | None:
     """What gives a loop its two variables: enumerate, zip or items (the dict
     method), or None for any other iterable."""

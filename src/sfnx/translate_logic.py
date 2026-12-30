@@ -187,6 +187,14 @@ def bound_names(
     return {**{name: bindings.get(name) for name in names}, **hidden}
 
 
+def argument_read(
+    name: str, bindings: Mapping[str, Expr], arguments: Mapping[str, ast.expr]
+) -> ast.expr | None:
+    """The argument a name stands for in a function called in an expression, or
+    None for any other name, a variable of the same name included."""
+    return None if name in bindings else arguments.get(name)
+
+
 def machine_bindings(
     bindings: Mapping[str, Expr], hidden: Mapping[str, Expr | None]
 ) -> dict[str, Expr]:

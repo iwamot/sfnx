@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from jsonata.parser import Parser
 
+from sfnx.testing_jsonata_logic import text_of
+
 
 class Unsupported(ValueError):
     """A definition, or a field of one, that run() does not interpret. It is
@@ -130,7 +132,7 @@ def either_language(state: Mapping[str, object]) -> bool:
     if set(state) - {"Type", "Comment", "QueryLanguage", "Error", "Cause"}:
         return False
     return not any(
-        str(state[key]).startswith("{%") for key in ("Error", "Cause") if key in state
+        text_of(state.get(key)).startswith("{%") for key in ("Error", "Cause")
     )
 
 
@@ -141,14 +143,14 @@ def other_language(
     if "QueryLanguage" in state and state["QueryLanguage"] != "JSONata":
         return [
             Unsupported(
-                f"{name}: QueryLanguage {state['QueryLanguage']} is not run by"
-                " sfnx.testing, which runs JSONata only"
+                f"{name}: QueryLanguage {text_of(state['QueryLanguage'])} is not run"
+                " by sfnx.testing, which runs JSONata only"
             )
         ]
     if state.get("QueryLanguage", language) != "JSONata":
         return [
             Unsupported(
-                f"{name}: the state is in {language}, as the definition does not"
+                f"{name}: the state is in {text_of(language)}, as the definition does not"
                 " set QueryLanguage to JSONata; set it there or on the state, as"
                 " sfnx.testing runs JSONata only"
             )
@@ -178,7 +180,9 @@ def state_not_run(
     kind = state.get("Type")
     if not isinstance(kind, str) or kind not in FIELDS:
         return [
-            Unsupported(f"{name}: the state type {kind} is not run by sfnx.testing")
+            Unsupported(
+                f"{name}: the state type {text_of(kind)} is not run by sfnx.testing"
+            )
         ]
     return [
         *([] if either_language(state) else other_language(name, state, language)),
@@ -358,7 +362,7 @@ NESTED = frozenset({"Comment", "Choices", "Catch", "Branches", "ItemProcessor"})
 
 def rejected(
     definition: Mapping[str, object],
-) -> list[InvalidDefinition | Reading]:
+) -> list[InvalidDefinition | Unsupported | Reading]:
     """What Step Functions rejects in a definition, in order, with each
     expression where it is looked at."""
     return [*invalid(definition, frozenset()), *invalid_whole(definition)]
@@ -379,7 +383,9 @@ def invalid_whole(definition: Mapping[str, object]) -> list[InvalidDefinition]:
         names.add(name)
         if "Label" in state and state["Label"] in labels:
             found.append(
-                InvalidDefinition(f"{name}: another Map has the Label {state['Label']}")
+                InvalidDefinition(
+                    f"{name}: another Map has the Label {text_of(state['Label'])}"
+                )
             )
         if "Label" in state:
             labels.append(state["Label"])
@@ -409,7 +415,7 @@ def every_state(
 
 def invalid(
     machine: Mapping[str, object], outer: frozenset[str]
-) -> list[InvalidDefinition | Reading]:
+) -> list[InvalidDefinition | Unsupported | Reading]:
     """What Step Functions rejects in a definition, in the states of the
     machine or of one branch: a transition to a state that is not among them,
     a state other than the first that no state goes to, an expression that
@@ -447,9 +453,9 @@ def misled(
     ]
     found = []
     if not among(start, states):
-        found.append(InvalidDefinition(f"StartAt: there is no state {start}"))
+        found.append(InvalidDefinition(f"StartAt: there is no state {text_of(start)}"))
     found += [
-        InvalidDefinition(f"{name}: there is no state {target} to go to")
+        InvalidDefinition(f"{name}: there is no state {text_of(target)} to go to")
         for name, target in ways
         if not among(target, states)
     ]
@@ -467,8 +473,9 @@ def among(target: object, names: Collection[str]) -> bool:
     return isinstance(target, str) and target in names
 
 
-def readings(name: str, state: Mapping[str, object]) -> list[Reading]:
-    """The expressions of a state, of its Choice rules and of its catchers."""
+def readings(name: str, state: Mapping[str, object]) -> list[Unsupported | Reading]:
+    """The expressions of a state, of its Choice rules and of its catchers, as
+    expressions_in finds them."""
     made = {"result"} if state.get("Type") in RESULT_STATES else set()
     errors = STATES_FIELDS | {"errorOutput"}
     return [
@@ -608,18 +615,22 @@ def expression(template: object) -> str | None:
 
 def expressions_in(
     where: str, template: object, allowed: frozenset[str]
-) -> list[Reading]:
-    """Every expression in a field."""
-    if isinstance(template, dict):
-        inside = [*template.values()]
-    elif isinstance(template, list):
-        inside = template
-    else:
-        code = expression(template)
-        return [] if code is None else [Reading(where, code, allowed)]
-    return [
-        found for value in inside for found in expressions_in(where, value, allowed)
-    ]
+) -> list[Unsupported | Reading]:
+    """Every expression in a field, or what is wrong with one nested deeper than
+    Python goes."""
+
+    def codes(value: object) -> list[str]:
+        if isinstance(value, dict):
+            return [code for each in value.values() for code in codes(each)]
+        if isinstance(value, list):
+            return [code for each in value for code in codes(each)]
+        code = expression(value)
+        return [] if code is None else [code]
+
+    try:
+        return [Reading(where, code, allowed) for code in codes(template)]
+    except RecursionError:
+        return [Unsupported(f"{where}: it is nested too deep for sfnx.testing")]
 
 
 def unread(reading: Reading, problem: Exception) -> Unsupported:

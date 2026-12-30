@@ -84,9 +84,9 @@ from sfnx.comprehension_logic import (
     quantified,
     quantified_argument,
     starred_element,
+    told_by_iterable,
     unpacked,
     unpacked_entry,
-    unpacking,
     value_type,
     variable_of,
 )
@@ -167,6 +167,7 @@ from sfnx.translate_logic import (
     Proven,
     Runs,
     addition,
+    argument_read,
     arguments_past,
     arithmetic,
     arithmetic_symbol,
@@ -334,8 +335,8 @@ class Translator:
         written into it too, in order. runs is how often the expression runs.
         What the arguments of such a call hold is left to its translation."""
         if isinstance(node, ast.Name):
-            if node.id in self.arguments and node.id not in self.bindings:
-                given = self.arguments[node.id]
+            given = argument_read(node.id, self.bindings, self.arguments)
+            if given is not None:
                 yield from self.past(node.id).state_calls(given, runs)
             return
         if isinstance(node, ast.Call):
@@ -437,10 +438,11 @@ class Translator:
     def name(self, node: ast.Name) -> Expr:
         if node.id in self.bindings:
             return self.bindings[node.id]
-        if node.id in self.arguments:
+        given = argument_read(node.id, self.bindings, self.arguments)
+        if given is not None:
             # An argument that is not a value where the call is written
             # is not one where the function reads it either.
-            return self.past(node.id).expr(self.arguments[node.id])
+            return self.past(node.id).expr(given)
         if is_context(node, self.names):
             return CONTEXT_OBJECT
         self.check_import(node)
@@ -504,9 +506,7 @@ class Translator:
     def comprehended(self, generator: ast.comprehension, rule: str) -> str:
         """The variable a for of a comprehension binds."""
         name = variable_of(generator, rule)
-        if isinstance(name, CompileError) and unpacking(generator.iter):
-            # Raise the advice of enumerate() or zip(), which says what to
-            # count with, rather than the rule.
+        if told_by_iterable(name, generator.iter):
             self.expr(generator.iter)
         return accepted(name)
 
