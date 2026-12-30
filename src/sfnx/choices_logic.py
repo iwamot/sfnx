@@ -432,8 +432,9 @@ def evaluated_on_each_way(
     transition evaluated them, as evaluated_once says, on each way out: a
     rule's tests up to its own, then the rest of the rule, whose Assign goes
     on the way with the transition's, or every test, then the Choice's own
-    Assign, on the Default."""
-    read = {n: as_expr(values[n]) for n in used}
+    Assign, on the Default. A variable the transition assigns no value counts
+    for nothing."""
+    read = {n: as_expr(values[n]) for n in used if n in values}
     rules = rules_of(choice)
     tests = [expressions_in(rule.get("Condition")) for rule in rules]
     rests = [{k: v for k, v in rule.items() if k != "Condition"} for rule in rules]

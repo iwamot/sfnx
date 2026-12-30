@@ -442,7 +442,11 @@ def folded_call(
             if written(joined):
                 # Lists written in the source joined, as a hand-writer writes
                 # the one list; JSON is JSONata that means the same.
-                code = json.dumps(joined, ensure_ascii=False)
+                try:
+                    code = json.dumps(joined, ensure_ascii=False, default=template_of)
+                except ValueError:
+                    # A value JSON has no text for is left to $append.
+                    return None
                 return Expr(
                     code, joined, type=type, constructor=True, defined=True, total=True
                 )

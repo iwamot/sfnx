@@ -952,6 +952,8 @@ def test_replaced_names(source, statements, expected):
         (line("d['a'] += [1]"), ("d", "a"), False),
         (line("d['a'] |= {}"), ("d", "a", "b"), True),
         (line("d |= {}"), ("d", "a"), True),
+        (line("xs = 1"), (), False),
+        (line("xs += [1]"), (), False),
     ],
 )
 def test_replaces(statement, path, expected):
