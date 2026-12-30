@@ -274,6 +274,31 @@ try:
 except Exception:
     return status
 """
+CALLED_AFTER_A_MAP_IN_A_LOOP = """\
+def f(x: int):
+    t = random.random() * 0 + x
+    if t > 1:
+        return t
+    return t + 10
+
+
+def g(n: int):
+    t = random.random() * 0 + n
+    if t > 0:
+        return t
+    return t + 100
+
+
+xs: list[int] = input["xs"]
+out: list = []
+i: int = 0
+while i < 2:
+    ys = inline_map(f, xs)
+    n = g(i)
+    out = out + [ys, n]
+    i = i + 1
+return out
+"""
 READS_THE_RESULT = """\
 r = "none"
 
@@ -1123,6 +1148,17 @@ CASES: tuple[Case, ...] = (
         "the outer test with and, which evaluates no more once that is false",
         backs="JSONata's `and` and `or` evaluate no more once the first side decides",
         states=("Choice", "Succeed", "Succeed", "Succeed"),
+    ),
+    Case(
+        "function-called-after-a-map-in-a-loop",
+        "loop",
+        CALLED_AFTER_A_MAP_IN_A_LOOP,
+        {"xs": [1, 2]},
+        Value([[11, 2], 100, [11, 2], 1]),
+        "both functions have a t of their own; the loop leads back to the Map, "
+        "and Step Functions rejects a Map that assigns what the machine does",
+        random=(0.5,) * 6,
+        calls=6,
     ),
     Case(
         "volatile-read-twice-keeps-its-state",
