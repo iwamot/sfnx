@@ -2,6 +2,8 @@
 value it gives. The syntax is that of the JSONata documentation, and what a
 state's fields hold that of the Amazon States Language."""
 
+from dataclasses import replace
+
 import pytest
 
 from sfnx.expressions_logic import (
@@ -1158,6 +1160,21 @@ def test_index(value, position, expected):
         ("not", [YES], BOOL, NO),
         ("not", [ONE], BOOL, None),
         ("append", [ONES, L], LIST, None),
+        # A value in an Expr of its own, and one JSON has no text for.
+        (
+            "append",
+            [ONES, replace(ONES, template=[literal(2)])],
+            LIST,
+            Expr(
+                "[1, 2]",
+                [1, literal(2)],
+                type=LIST,
+                constructor=True,
+                defined=True,
+                total=True,
+            ),
+        ),
+        ("append", [ONES, replace(ONES, template=[{1}])], LIST, None),
         (
             "append",
             [ONES, ONES],

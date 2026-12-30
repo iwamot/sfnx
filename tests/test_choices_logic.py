@@ -823,6 +823,8 @@ CODES = {"n": "$m"}
             {"n": RANDOM},
             Reject.CHANGES_EVALUATION_COUNT,
         ),
+        # The transition assigns n no value.
+        (SECOND, {}, None),
     ],
 )
 def test_evaluated_on_each_way(choice, values, expected):

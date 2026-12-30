@@ -490,7 +490,10 @@ def replaced_names(source: ast.expr, statements: Sequence[ast.stmt]) -> set[str]
 
 def replaces(statement: ast.stmt, path: tuple[str, ...]) -> bool:
     """Whether a statement gives a variable, or a key in it, another list or dict
-    than the one it holds. xs += ys and d |= e change the one it holds."""
+    than the one it holds. xs += ys and d |= e change the one it holds, and no
+    statement replaces what no path leads to."""
+    if not path:
+        return False
     if isinstance(statement, ast.AugAssign) and path_of(statement.target) == path:
         return False
     key = key_assigned(statement)

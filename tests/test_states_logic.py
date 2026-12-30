@@ -1,5 +1,6 @@
 import pytest
 
+from sfnx.expressions_logic import Expr
 from sfnx.states_logic import (
     assign_before,
     assigns,
@@ -685,6 +686,13 @@ def test_loose_in(value, expected):
         # Where there are no states.
         (None, {"d": DONE}, ['+ d: {"Type": "Succeed"}']),
         ({"d": DONE}, [], ['- d: {"Type": "Succeed"}']),
+        # An expression as its template, and what is no JSON as its text.
+        (
+            {"d": {"Output": Expr("$n", "{% $n %}")}},
+            {},
+            ['- d: {"Output": "{% $n %}"}'],
+        ),
+        ({"d": {1}}, {}, ['- d: "{1}"']),
     ],
 )
 def test_changed_states(before, after, expected):

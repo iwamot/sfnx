@@ -347,7 +347,8 @@ def changed_states(before: object, after: object) -> list[str]:
     was = before if isinstance(before, dict) else {}
     now = after if isinstance(after, dict) else {}
     return [
-        f"{sign} {name}: {json.dumps(held[name], ensure_ascii=False)}"
+        f"{sign} {name}: "
+        + json.dumps(emitted(held[name]), ensure_ascii=False, default=str)
         for name in dict.fromkeys([*was, *now])
         if was.get(name) != now.get(name)
         for sign, held in (("-", was), ("+", now))
