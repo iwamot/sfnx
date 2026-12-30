@@ -143,13 +143,14 @@ def after_branches(paths: Sequence[Flow]) -> Flow:
 @dataclass
 class Loop:
     """A loop being compiled: the types at its head, the functions defined
-    before it, and the flows that leave its body early through break and
-    continue."""
+    before it, the flows that leave its body early through break and continue,
+    and the variables that the branches and Map processors in it assign."""
 
     head: dict[str, Type | None]
     functions: frozenset[str] = frozenset()
     breaks: list[Flow] = field(default_factory=list)
     continues: list[Flow] = field(default_factory=list)
+    branched: set[str] = field(default_factory=set)
 
 
 def loop_from(bindings: Mapping[str, Expr], functions: Iterable[str]) -> Loop:
@@ -161,6 +162,14 @@ def loop_from(bindings: Mapping[str, Expr], functions: Iterable[str]) -> Loop:
 def functions_before(loops: Iterable[Loop]) -> list[frozenset[str]]:
     """The functions defined before each of some loops."""
     return [loop.functions for loop in loops]
+
+
+def names_branched(loops: Iterable[Loop]) -> set[str]:
+    """The variables that a branch or a Map processor in one of some loops
+    assigns. The loop leads back to it, so nothing in the loop outside it may
+    assign them: Step Functions rejects a branch that assigns a variable of the
+    machine's."""
+    return set[str]().union(*(loop.branched for loop in loops))
 
 
 def leaving(loop: Loop, node: ast.Break | ast.Continue) -> list[Flow]:

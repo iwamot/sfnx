@@ -66,6 +66,7 @@ from sfnx.loops_logic import (
     loop_from,
     loop_target,
     named_after,
+    names_branched,
     narrowed_flow,
     nearer,
     needed_types,
@@ -381,6 +382,9 @@ class Scope:
         # Names the bodies of functions called directly assigned here, which a
         # later call may use again.
         self.expanded: set[str] = set()
+        # The variables the branches and Map processors here assign, those
+        # inside them too.
+        self.branched: set[str] = set()
         # The comparisons of a variable with a value written in the source,
         # the tests a Choice decided by known values can drop, by variable.
         self.flags: Mapping[str, list[ast.Compare]] = {}
@@ -893,7 +897,13 @@ class Scope:
             self.assigned,
             self.expanded,
             self.expansions,
-            [self.bindings, self.outer, self.hidden, self.spellings.values()],
+            [
+                self.bindings,
+                self.outer,
+                self.hidden,
+                self.spellings.values(),
+                names_branched(self.loops),
+            ],
         )
 
     def pass_argument(self, passed: Passed) -> None:
@@ -1123,7 +1133,13 @@ class Scope:
 
     def fresh(self, base: str, node: ast.AST) -> str:
         """A variable of the loop's or the handler's own, as fresh_name says."""
-        used = [self.taken, self.hidden, self.bindings, self.spellings.values()]
+        used = [
+            self.taken,
+            self.hidden,
+            self.bindings,
+            self.spellings.values(),
+            names_branched(self.loops),
+        ]
         name = accepted(fresh_name(base, used, node))
         self.hidden.add(name)
         return name
@@ -1469,7 +1485,12 @@ class Scope:
     ) -> tuple[State, list[Type | None]]:
         """The states of a function, and the types of what its returns give."""
         scope.materialize(function.body, function, "parameters")
-        return with_docstring(scope.run(function), function), scope.returns
+        states = with_docstring(scope.run(function), function)
+        inside = scope.assigned | scope.branched
+        self.branched |= inside
+        for loop in self.loops:
+            loop.branched |= inside
+        return states, scope.returns
 
     def run(self, function: ast.FunctionDef) -> State:
         """The states of the function this scope compiles."""

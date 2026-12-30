@@ -32,6 +32,7 @@ from sfnx.loops_logic import (
     loop_from,
     loop_target,
     named_after,
+    names_branched,
     narrowed_flow,
     nearer,
     needed_types,
@@ -264,6 +265,22 @@ def test_loop_from(bindings, functions, expected):
 )
 def test_functions_before(loops, expected):
     assert functions_before(loops) == expected
+
+
+@pytest.mark.parametrize(
+    ("loops", "expected"),
+    [
+        (
+            [Loop({}, branched={"t", "u"}), Loop({}, branched={"t", "名"})],
+            {"t", "u", "名"},
+        ),
+        # A loop without a branch keeps nothing from use.
+        ([Loop({"n": NUM}, frozenset("f"))], set()),
+        ([], set()),
+    ],
+)
+def test_names_branched(loops, expected):
+    assert names_branched(loops) == expected
 
 
 @pytest.mark.parametrize(
