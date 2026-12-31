@@ -2,13 +2,12 @@
 definition gives in their place."""
 
 import ast
-import copy
 from collections.abc import Collection, Container, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from sfnx.diagnostics_logic import CompileError
-from sfnx.functions_logic import Renamer, assigned_names, local_names
+from sfnx.functions_logic import assigned_names, local_names, with_names
 from sfnx.module_logic import Constant
 from sfnx.statements_logic import flags
 
@@ -92,7 +91,7 @@ def with_own_names(
     if not clashing:
         return function
     renaming = free_names(clashing, [outside, names_written(function), *used])
-    return Renamer(renaming).visit(copy.deepcopy(function))
+    return with_names(function, renaming)
 
 
 def variable_problem(name: str, spelled: str, node: ast.AST) -> CompileError | None:
