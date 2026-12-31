@@ -38,6 +38,7 @@ from sfnx.functions_logic import (
     stored,
     undefined,
     unread,
+    with_names,
 )
 from sfnx.jsontypes_logic import NUMBER, STRING, of
 from sfnx.module_logic import Module
@@ -378,6 +379,28 @@ CALLERS = {
 )
 def test_makes_states(given, expected):
     assert makes_states(given, NAMES, CALLERS) is expected
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (called("a(b.a, c)"), "n(m.a, c)"),
+        (
+            function("def a(a: a, *b: int) -> str:\n    return a + b"),
+            "def a(n: a, *m: int) -> str:\n    return n + m",
+        ),
+        # The annotation of a variable is read in the function.
+        (line("a: b = 1"), "n: m = 1"),
+        (line("import a"), "import a"),
+        (line("x = 'a'"), "x = 'a'"),
+        (
+            line("try:\n    pass\nexcept a as b:\n    raise b"),
+            "try:\n    pass\nexcept n as m:\n    raise m",
+        ),
+    ],
+)
+def test_with_names(given, expected):
+    assert ast.unparse(with_names(given, RENAMING)) == expected
 
 
 @pytest.mark.parametrize(

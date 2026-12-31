@@ -198,32 +198,32 @@ def makes_states(
     )
 
 
-class Renamer(ast.NodeTransformer):
-    """Rename names where they are read, assigned, or bound by a parameter or
-    an except clause."""
+def with_names[Node: ast.AST](node: Node, renaming: Mapping[str, str]) -> Node:
+    """A copy of a part of a program with each name renamed as renaming says,
+    where it is read, assigned, or bound by a parameter or an except clause. The
+    annotation of a parameter is read outside the function, so it stays."""
+    copied = copy.deepcopy(node)
+    parts = list(ast.walk(copied))
+    annotations = {
+        id(each)
+        for part in parts
+        if isinstance(part, ast.arg) and part.annotation is not None
+        for each in ast.walk(part.annotation)
+    }
+    for part in parts:
+        match part:
+            case ast.Name(id=name) if id(part) not in annotations:
+                part.id = renaming.get(name, name)
+            case ast.arg(arg=name):
+                part.arg = renaming.get(name, name)
+            case ast.ExceptHandler(name=str(name)):
+                part.name = renaming.get(name, name)
+    return copied
 
-    def __init__(self, renaming: dict[str, str]):
-        self.renaming = renaming
 
-    def visit_Name(self, node: ast.Name) -> ast.Name:
-        node.id = self.renaming.get(node.id, node.id)
-        return node
-
-    def visit_arg(self, node: ast.arg) -> ast.arg:
-        node.arg = self.renaming.get(node.arg, node.arg)
-        return node
-
-    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.ExceptHandler:
-        if node.name is not None:
-            node.name = self.renaming.get(node.name, node.name)
-        self.generic_visit(node)
-        return node
-
-
-def renamed(statements: list[ast.stmt], renaming: dict[str, str]) -> list[ast.stmt]:
+def renamed(statements: list[ast.stmt], renaming: Mapping[str, str]) -> list[ast.stmt]:
     """A copy of statements with each name renamed as renaming says."""
-    renamer = Renamer(renaming)
-    return [renamer.visit(statement) for statement in copy.deepcopy(statements)]
+    return [with_names(statement, renaming) for statement in statements]
 
 
 def local_names(function: ast.FunctionDef) -> set[str] | CompileError:
